@@ -842,7 +842,6 @@ private fun DustCapArtworkPane(
             artworkUri = track.artworkUri,
             contentDescription = contentDescription,
             fallbackIndex = track.title.hashCode(),
-            targetSizePx = 1024,
             usePlaceholder = false,
             preferHd = true,
             modifier = Modifier.fillMaxSize()

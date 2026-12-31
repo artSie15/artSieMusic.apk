@@ -190,21 +190,35 @@ fun Modifier.sharedArtworkBounds(
     }
 }
 
-private fun findCachedArtworkKey(
-    context: Context,
-    rawUri: String,
-    hdUri: String?
-): Pair<MemoryCache.Key, Boolean>? {
+const val HD_ARTWORK_TARGET_SIZE_PX = 1600
+const val HD_ARTWORK_CACHE_KEY_SUFFIX = "#hd"
+
+fun hdArtworkMemoryCacheKey(uri: String): String = "$uri$HD_ARTWORK_CACHE_KEY_SUFFIX"
+
+private fun shouldUseIsolatedHdCache(preferHd: Boolean, targetSizePx: Int?): Boolean {
+    return preferHd && (targetSizePx == null || targetSizePx >= 1024)
+}
+
+private fun findRawCachedArtworkKey(context: Context, rawUri: String): MemoryCache.Key? {
     val memCache = context.imageLoader.memoryCache ?: return null
-    var rawMatch: MemoryCache.Key? = null
     for (k in memCache.keys) {
-        val keyStr = k.key
-        if (hdUri != null && keyStr == hdUri) return k to true
-        if (rawMatch == null && keyStr == rawUri) {
-            rawMatch = k
-        }
+        if (k.key == rawUri) return k
     }
-    return rawMatch?.let { it to false }
+    return null
+}
+
+private fun findBestCachedHdArtworkKey(
+    context: Context,
+    candidateUris: List<String>
+): Pair<Int, MemoryCache.Key>? {
+    val memCache = context.imageLoader.memoryCache ?: return null
+    val keySet = memCache.keys
+    for (idx in candidateUris.indices) {
+        val targetKey = hdArtworkMemoryCacheKey(candidateUris[idx])
+        val hit = keySet.firstOrNull { it.key == targetKey }
+        if (hit != null) return idx to hit
+    }
+    return null
 }
 
 @Composable
@@ -232,128 +246,158 @@ fun ArtworkImage(
             contentScale = ContentScale.Crop,
             modifier = modifier
         )
+    } else if (!preferHd) {
+        val placeholderKey = remember(artworkUri) {
+            findRawCachedArtworkKey(context, artworkUri)
+        }
+        val request = remember(artworkUri, targetSizePx, enableCrossfade, placeholderKey) {
+            ImageRequest.Builder(context)
+                .data(artworkUri)
+                .allowRgb565(true)
+                .apply {
+                    if (placeholderKey != null) {
+                        placeholderMemoryCacheKey(placeholderKey)
+                    }
+                    if (targetSizePx != null && targetSizePx > 0) {
+                        size(targetSizePx, targetSizePx)
+                    }
+                    precision(coil.size.Precision.INEXACT)
+                    if (enableCrossfade && placeholderKey == null) crossfade(120) else crossfade(false)
+                }
+                .build()
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = contentDescription,
+            placeholder = if (usePlaceholder) painterResource(id = fallbackRes) else null,
+            error = painterResource(id = fallbackRes),
+            filterQuality = FilterQuality.Low,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
     } else {
-        val hdUri = remember(artworkUri, preferHd) {
-            if (preferHd) OnlineArtworkResolver.upgradeArtworkUrlForHd(artworkUri) ?: artworkUri else artworkUri
+        val isHdSlot = shouldUseIsolatedHdCache(preferHd = true, targetSizePx = targetSizePx)
+        val effectiveSizePx = if (targetSizePx != null && targetSizePx > 0) targetSizePx else HD_ARTWORK_TARGET_SIZE_PX
+        val candidates = remember(artworkUri) {
+            OnlineArtworkResolver.buildHdArtworkCandidateUrls(artworkUri).ifEmpty { listOf(artworkUri) }
         }
-        val shouldProgressiveUpgrade = preferHd && hdUri != artworkUri
-        val cachedHit = remember(artworkUri, hdUri, preferHd) {
-            findCachedArtworkKey(context, artworkUri, if (preferHd) hdUri else null)
+        val cachedHdHit = remember(artworkUri, candidates, isHdSlot) {
+            if (isHdSlot) findBestCachedHdArtworkKey(context, candidates) else null
         }
-        val hdAlreadyInMemory = cachedHit?.second == true
-        val placeholderKey = cachedHit?.first
+        val rawPlaceholderKey = remember(artworkUri) {
+            findRawCachedArtworkKey(context, artworkUri)
+        }
 
-        if (!shouldProgressiveUpgrade || hdAlreadyInMemory) {
-            val requestUri = if (preferHd) hdUri else artworkUri
-            val request = remember(requestUri, targetSizePx, preferHd, enableCrossfade, placeholderKey) {
+        if (cachedHdHit != null || candidates.size == 1) {
+            val requestUri = cachedHdHit?.let { candidates[it.first] } ?: candidates[0]
+            val placeholderKey = cachedHdHit?.second ?: rawPlaceholderKey
+            val request = remember(requestUri, effectiveSizePx, isHdSlot, enableCrossfade, placeholderKey) {
                 ImageRequest.Builder(context)
                     .data(requestUri)
-                    .allowRgb565(true)
+                    .allowRgb565(false)
                     .apply {
+                        if (isHdSlot) {
+                            memoryCacheKey(hdArtworkMemoryCacheKey(requestUri))
+                        }
                         if (placeholderKey != null) {
                             placeholderMemoryCacheKey(placeholderKey)
                         }
-                        when {
-                            targetSizePx != null && targetSizePx > 0 -> {
-                                size(targetSizePx, targetSizePx)
-                                precision(coil.size.Precision.INEXACT)
-                            }
-                            preferHd -> {
-                                size(1440, 1440)
-                                precision(coil.size.Precision.INEXACT)
-                            }
-                            else -> precision(coil.size.Precision.INEXACT)
-                        }
+                        size(effectiveSizePx, effectiveSizePx)
+                        precision(coil.size.Precision.INEXACT)
                         if (enableCrossfade && placeholderKey == null) crossfade(120) else crossfade(false)
                     }
                     .build()
             }
-            var fallbackToRaw by remember(artworkUri, requestUri) { mutableStateOf(false) }
-            val effectiveRequest = remember(request, fallbackToRaw, artworkUri) {
-                if (fallbackToRaw && requestUri != artworkUri) {
-                    ImageRequest.Builder(context)
-                        .data(artworkUri)
-                        .allowRgb565(true)
-                        .precision(coil.size.Precision.INEXACT)
-                        .crossfade(false)
-                        .build()
-                } else {
-                    request
-                }
-            }
             AsyncImage(
-                model = effectiveRequest,
+                model = request,
                 contentDescription = contentDescription,
                 placeholder = if (usePlaceholder) painterResource(id = fallbackRes) else null,
                 error = painterResource(id = fallbackRes),
-                onError = {
-                    if (preferHd && !fallbackToRaw && requestUri != artworkUri) {
-                        fallbackToRaw = true
-                    }
-                },
-                filterQuality = if (preferHd) FilterQuality.High else FilterQuality.Low,
+                filterQuality = FilterQuality.High,
                 contentScale = ContentScale.Crop,
                 modifier = modifier
             )
         } else {
-            // Progressive HD upgrade: render the cached fast URL immediately on frame 1
-            // underneath, and seamlessly layer the HD URL on top once it loads. If HD
-            // fails (e.g. YouTube maxresdefault.jpg 404), the working cover stays intact.
-            var hdLoaded by remember(artworkUri, hdUri) { mutableStateOf(false) }
-            var hdFailed by remember(artworkUri, hdUri) { mutableStateOf(false) }
-            val basePlaceholderKey = remember(artworkUri) {
-                findCachedArtworkKey(context, artworkUri, null)?.first
-            }
-            val baseRequest = remember(artworkUri, targetSizePx, basePlaceholderKey) {
+            // Progressive HD upgrade with intermediate fallback chain (e.g. YouTube
+            // maxresdefault -> hq720 -> sddefault -> hqdefault -> raw). Uses an isolated
+            // `#hd` cache key and full 32-bit ARGB_8888 decoding so small thumbnails never
+            // shadow or soften Now Playing covers.
+            var candidateIdx by remember(artworkUri, candidates) { mutableStateOf(0) }
+            var hdLoaded by remember(artworkUri, candidates) { mutableStateOf(false) }
+            val activeCandidate = candidates.getOrNull(candidateIdx)
+            val rawIsFirstCandidate = candidates.first() == artworkUri
+            val stopOverlay = activeCandidate == null || (candidateIdx > 0 && activeCandidate == artworkUri)
+            val showBaseLayer = !rawIsFirstCandidate && !hdLoaded
+
+            val baseRequest = remember(artworkUri, effectiveSizePx, isHdSlot, rawPlaceholderKey) {
                 ImageRequest.Builder(context)
                     .data(artworkUri)
-                    .allowRgb565(true)
+                    .allowRgb565(false)
                     .apply {
-                        if (basePlaceholderKey != null) {
-                            placeholderMemoryCacheKey(basePlaceholderKey)
+                        if (isHdSlot) {
+                            memoryCacheKey(hdArtworkMemoryCacheKey(artworkUri))
                         }
-                        if (targetSizePx != null && targetSizePx > 0) {
-                            size(targetSizePx, targetSizePx)
+                        if (rawPlaceholderKey != null) {
+                            placeholderMemoryCacheKey(rawPlaceholderKey)
                         }
+                        size(effectiveSizePx, effectiveSizePx)
                         precision(coil.size.Precision.INEXACT)
                         crossfade(false)
                     }
                     .build()
             }
-            val hdRequest = remember(hdUri, targetSizePx) {
-                ImageRequest.Builder(context)
-                    .data(hdUri)
-                    .allowRgb565(true)
-                    .apply {
-                        if (targetSizePx != null && targetSizePx > 0) {
-                            size(targetSizePx, targetSizePx)
-                        } else {
-                            size(1440, 1440)
+            val candidateRequest = remember(activeCandidate, effectiveSizePx, isHdSlot, rawPlaceholderKey, rawIsFirstCandidate) {
+                activeCandidate?.let { uri ->
+                    ImageRequest.Builder(context)
+                        .data(uri)
+                        .allowRgb565(false)
+                        .apply {
+                            if (isHdSlot) {
+                                memoryCacheKey(hdArtworkMemoryCacheKey(uri))
+                            }
+                            if (rawIsFirstCandidate && rawPlaceholderKey != null) {
+                                placeholderMemoryCacheKey(rawPlaceholderKey)
+                            }
+                            size(effectiveSizePx, effectiveSizePx)
+                            precision(coil.size.Precision.INEXACT)
+                            crossfade(false)
                         }
-                        precision(coil.size.Precision.INEXACT)
-                        crossfade(false)
-                    }
-                    .build()
+                        .build()
+                }
             }
             Box(modifier = modifier) {
-                if (!hdLoaded) {
+                if (showBaseLayer) {
                     AsyncImage(
                         model = baseRequest,
                         contentDescription = contentDescription,
                         placeholder = if (usePlaceholder) painterResource(id = fallbackRes) else null,
                         error = painterResource(id = fallbackRes),
-                        filterQuality = FilterQuality.Low,
+                        filterQuality = FilterQuality.High,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.matchParentSize()
                     )
                 }
-                if (!hdFailed) {
+                if (!stopOverlay && candidateRequest != null) {
+                    val isLastCandidate = candidateIdx >= candidates.lastIndex
                     AsyncImage(
-                        model = hdRequest,
-                        contentDescription = if (hdLoaded) contentDescription else null,
+                        model = candidateRequest,
+                        contentDescription = if (hdLoaded || rawIsFirstCandidate) contentDescription else null,
+                        placeholder = if (rawIsFirstCandidate && usePlaceholder) painterResource(id = fallbackRes) else null,
+                        error = if (rawIsFirstCandidate && isLastCandidate) painterResource(id = fallbackRes) else null,
                         onSuccess = { hdLoaded = true },
-                        onError = { hdFailed = true },
+                        onError = {
+                            if (!hdLoaded && candidateIdx < candidates.size) {
+                                candidateIdx += 1
+                            }
+                        },
                         filterQuality = FilterQuality.High,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.matchParentSize()
+                    )
+                } else if (rawIsFirstCandidate && activeCandidate == null) {
+                    Image(
+                        painter = painterResource(id = fallbackRes),
+                        contentDescription = contentDescription,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.matchParentSize()
                     )

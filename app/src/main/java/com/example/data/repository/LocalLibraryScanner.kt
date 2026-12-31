@@ -689,7 +689,7 @@ class LocalLibraryScanner(
                         }.getOrNull()
                         if (frame != null) {
                             embeddedCacheTarget.outputStream().use { out ->
-                                frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+                                frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
                             }
                             frame.recycle()
                             if (embeddedCacheTarget.exists() && embeddedCacheTarget.length() > 512L) {

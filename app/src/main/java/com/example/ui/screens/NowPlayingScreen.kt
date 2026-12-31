@@ -214,6 +214,7 @@ import com.example.ui.components.ArtworkCutShape
 import com.example.ui.components.ArtworkImage
 import com.example.ui.components.ArtworkVisualSlot
 import com.example.ui.components.CoverSlideState
+import com.example.ui.components.HD_ARTWORK_TARGET_SIZE_PX
 import com.example.ui.components.LiquidGlassCard
 import com.example.ui.components.LocalAnimatedVisibilityScope
 import com.example.ui.components.QualityBadgePill
@@ -224,6 +225,7 @@ import com.example.ui.components.bottomSmoothFadeMask
 import com.example.ui.components.computeCoverSlideDragOffset
 import com.example.ui.components.executeDeleteFromMobile
 import com.example.ui.components.formatDuration
+import com.example.ui.components.hdArtworkMemoryCacheKey
 import com.example.ui.components.isTrackDeletableFromMobile
 import com.example.ui.components.sharedArtworkBounds
 import com.example.ui.theme.AmbientPalette
@@ -366,12 +368,14 @@ fun NowPlayingScreen(
             q.getOrNull(idx + 1)?.artworkUri,
             q.getOrNull(idx + 2)?.artworkUri
         ).mapNotNull { raw ->
-            OnlineArtworkResolver.upgradeArtworkUrlForHd(raw) ?: raw
+            OnlineArtworkResolver.buildHdArtworkCandidateUrls(raw).firstOrNull() ?: raw
         }.distinct().forEach { hdUri ->
             context.imageLoader.enqueue(
                 ImageRequest.Builder(context)
                     .data(hdUri)
-                    .size(1440, 1440)
+                    .allowRgb565(false)
+                    .memoryCacheKey(hdArtworkMemoryCacheKey(hdUri))
+                    .size(HD_ARTWORK_TARGET_SIZE_PX, HD_ARTWORK_TARGET_SIZE_PX)
                     .precision(Precision.INEXACT)
                     .build()
             )
@@ -945,7 +949,8 @@ fun NowPlayingScreen(
                                         contentDescription = "",
                                         fallbackIndex = artTrack.title.hashCode(),
                                         usePlaceholder = false,
-                                        targetSizePx = 320,
+                                        targetSizePx = if (bgBlurDp <= 1f) null else 320,
+                                        preferHd = bgBlurDp <= 1f,
                                         enableCrossfade = false,
                                         modifier = Modifier
                                             .fillMaxSize()

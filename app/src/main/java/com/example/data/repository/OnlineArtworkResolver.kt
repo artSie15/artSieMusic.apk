@@ -207,7 +207,7 @@ class OnlineArtworkResolver(
         }
 
         val currentMinDim = measureMinImageDimension(existingUri)
-        if (currentMinDim >= 720) {
+        if (currentMinDim >= 960) {
             return@withContext existingUri
         }
 
@@ -230,13 +230,13 @@ class OnlineArtworkResolver(
 
         // Try sibling folder cover (cover.jpg, folder.jpg, etc.)
         val folderCoverUri = findSiblingFolderCover(track)
-        if (folderCoverUri != null && measureMinImageDimension(folderCoverUri) >= maxOf(currentMinDim, 640)) {
+        if (folderCoverUri != null && measureMinImageDimension(folderCoverUri) >= maxOf(currentMinDim, 800)) {
             imbueTrackArtwork(track.id, folderCoverUri)
             return@withContext folderCoverUri
         }
 
-        // If still missing or noticeably low-res (<560px), look up 1200x1200 HD art online
-        if (currentMinDim < 560) {
+        // If still missing or noticeably low/mid-res (<720px), look up 1200x1200 HD art online
+        if (currentMinDim < 720) {
             val (cleanArtist, cleanTitle) = LyricsEngine.extractArtistTitleForLookup(track)
             if (isSearchableMusicTitle(cleanTitle)) {
                 val cachedFile = File(cacheDir, "art_$safeKey.jpg")
@@ -657,15 +657,25 @@ class OnlineArtworkResolver(
 
         private val googleSizeRegex = Regex("=[ws]\\d+[^?#\\s]*")
         private val ytimgVariantRegex = Regex("/(default|mqdefault|hqdefault|sddefault|hq720)\\.(jpg|webp)(\\?.*)?$", RegexOption.IGNORE_CASE)
+        private val ytimgAnyVariantRegex = Regex("/(default|mqdefault|hqdefault|sddefault|hq720|maxresdefault)\\.(jpg|webp)(\\?.*)?$", RegexOption.IGNORE_CASE)
         private val mzstaticSizeRegex = Regex("/\\d+x\\d+bb", RegexOption.IGNORE_CASE)
+        private val spotifySizeRegex = Regex("ab67616d0000(4851|1e02)", RegexOption.IGNORE_CASE)
+        private val deezerSizeRegex = Regex("/\\d+x\\d+-")
+        private val bandcampSizeRegex = Regex("_(2|3|4|5|7|8|9|16|17)(\\.(jpg|png|webp))(\\?.*)?$", RegexOption.IGNORE_CASE)
+        private val jamendoWidthRegex = Regex("([?&])width=\\d+", RegexOption.IGNORE_CASE)
+        private val mediaServerSizeRegex = Regex("([?&])(size|maxWidth|maxHeight)=\\d+", RegexOption.IGNORE_CASE)
+
+        private fun normalizeArtworkUrl(rawUrl: String): String {
+            return when {
+                rawUrl.startsWith("//") -> "https:$rawUrl"
+                rawUrl.startsWith("http://") -> "https://${rawUrl.removePrefix("http://")}"
+                else -> rawUrl
+            }
+        }
 
         fun upgradeArtworkUrlForHd(rawUrl: String?): String? {
             val trimmed = rawUrl?.trim()?.takeIf { it.isNotBlank() } ?: return null
-            val normalized = when {
-                trimmed.startsWith("//") -> "https:$trimmed"
-                trimmed.startsWith("http://") -> "https://${trimmed.removePrefix("http://")}"
-                else -> trimmed
-            }
+            val normalized = normalizeArtworkUrl(trimmed)
             if (!normalized.startsWith("https://")) return trimmed
             return when {
                 normalized.contains("googleusercontent.com", ignoreCase = true) ||
@@ -684,8 +694,47 @@ class OnlineArtworkResolver(
                 normalized.contains("mzstatic.com", ignoreCase = true) -> {
                     normalized.replace(mzstaticSizeRegex, "/1200x1200bb")
                 }
+                normalized.contains("scdn.co", ignoreCase = true) -> {
+                    normalized.replace(spotifySizeRegex, "ab67616d0000b273")
+                }
+                normalized.contains("dzcdn.net", ignoreCase = true) -> {
+                    normalized.replace(deezerSizeRegex, "/1000x1000-")
+                }
+                normalized.contains("bcbits.com", ignoreCase = true) -> {
+                    normalized.replace(bandcampSizeRegex, "_10$2$4")
+                }
+                normalized.contains("jamendo.com", ignoreCase = true) -> {
+                    normalized.replace(jamendoWidthRegex, "$1width=1200")
+                }
+                normalized.contains("getCoverArt", ignoreCase = true) ||
+                    normalized.contains("/Images/Primary", ignoreCase = true) -> {
+                    normalized.replace(mediaServerSizeRegex, "$1$2=1200")
+                }
                 else -> normalized
             }
+        }
+
+        /**
+         * Returns ordered HD-to-fallback candidate URLs for progressive Now Playing artwork loading.
+         * For YouTube thumbnails (`ytimg.com/vi`), steps down `maxresdefault -> hq720 -> sddefault -> hqdefault`
+         * so a missing `maxresdefault.jpg` never drops straight back to a blurry `default`/`mqdefault` thumbnail.
+         */
+        fun buildHdArtworkCandidateUrls(rawUrl: String?): List<String> {
+            val trimmed = rawUrl?.trim()?.takeIf { it.isNotBlank() } ?: return emptyList()
+            val normalized = normalizeArtworkUrl(trimmed)
+            if (!normalized.startsWith("https://")) return listOf(trimmed)
+            if (normalized.contains("ytimg.com/vi", ignoreCase = true) &&
+                ytimgAnyVariantRegex.containsMatchIn(normalized)
+            ) {
+                return listOf(
+                    normalized.replace(ytimgAnyVariantRegex, "/maxresdefault.jpg$3"),
+                    normalized.replace(ytimgAnyVariantRegex, "/hq720.jpg$3"),
+                    normalized.replace(ytimgAnyVariantRegex, "/sddefault.jpg$3"),
+                    normalized.replace(ytimgAnyVariantRegex, "/hqdefault.jpg$3"),
+                    normalized
+                ).distinct()
+            }
+            return listOfNotNull(upgradeArtworkUrlForHd(rawUrl), normalized).distinct()
         }
 
         fun upgradeArtworkUrlForPreview(rawUrl: String?): String? {
