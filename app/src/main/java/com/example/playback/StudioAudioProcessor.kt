@@ -620,10 +620,15 @@ class StudioAudioProcessor : BaseAudioProcessor() {
         }
 
         fun process(ch: Int, sample: Double): Double {
-            if (bypass) return sample
-            val out = b0 * sample + b1 * x1[ch] + b2 * x2[ch] - a1 * y1[ch] - a2 * y2[ch]
+            if (bypass) return if (sample.isFinite()) sample else 0.0
+            val safeSample = if (sample.isFinite()) sample else 0.0
+            val out = b0 * safeSample + b1 * x1[ch] + b2 * x2[ch] - a1 * y1[ch] - a2 * y2[ch]
+            if (!out.isFinite()) {
+                resetState()
+                return 0.0
+            }
             x2[ch] = x1[ch]
-            x1[ch] = sample
+            x1[ch] = safeSample
             y2[ch] = y1[ch]
             y1[ch] = out
             return out
@@ -967,7 +972,8 @@ class StudioAudioProcessor : BaseAudioProcessor() {
             var frameEnergy = 0.0
             for (ch in 0 until channels) {
                 var s = if (useFloat) {
-                    inputBuffer.float.toDouble()
+                    val f = inputBuffer.float.toDouble()
+                    if (f.isFinite()) f else 0.0
                 } else {
                     inputBuffer.short.toDouble() / 32768.0
                 }
@@ -1001,8 +1007,8 @@ class StudioAudioProcessor : BaseAudioProcessor() {
                 val airedHiSide = atmosSideAirShelf.process(0, (hiL - hiR) * 0.5 * AtmosSpatialMath.HIGH_SIDE_WIDTH)
                 val dampedRefFromL = atmosReverbDampL.process(0, atmosDelayBufL[atmosDelayPosL])
                 val dampedRefFromR = atmosReverbDampR.process(0, atmosDelayBufR[atmosDelayPosR])
-                atmosDelayBufL[atmosDelayPosL] = hiL
-                atmosDelayBufR[atmosDelayPosR] = hiR
+                atmosDelayBufL[atmosDelayPosL] = if (hiL.isFinite()) hiL else 0.0
+                atmosDelayBufR[atmosDelayPosR] = if (hiR.isFinite()) hiR else 0.0
                 atmosDelayPosL = if (atmosDelayPosL + 1 >= atmosDelayBufL.size) 0 else atmosDelayPosL + 1
                 atmosDelayPosR = if (atmosDelayPosR + 1 >= atmosDelayBufR.size) 0 else atmosDelayPosR + 1
                 val (atmosL, atmosR) = AtmosSpatialMath.mixStereoAtmosFrame(
@@ -1015,8 +1021,8 @@ class StudioAudioProcessor : BaseAudioProcessor() {
                     dampedRefFromL = dampedRefFromL,
                     dampedRefFromR = dampedRefFromR
                 )
-                sampleBuffer[0] = atmosL
-                sampleBuffer[1] = atmosR
+                sampleBuffer[0] = if (atmosL.isFinite()) atmosL else 0.0
+                sampleBuffer[1] = if (atmosR.isFinite()) atmosR else 0.0
             } else if (cfg.spatialAudioEnabled && channels >= 2 && !cfg.dolbyAtmosEnabled) {
                 // Audible 3D Spatial Audio virtualizer: anchor lows in center, boost airy stereo width,
                 // and add subtle damped Haas cross-channel early reflections for real depth even on small drivers.
@@ -1031,21 +1037,27 @@ class StudioAudioProcessor : BaseAudioProcessor() {
                 val hiSide = spatialSideAirShelf.process(0, (hiL - hiR) * 0.5 * 1.92)
                 val refFromL = spatialRefDampL.process(0, spatialDelayBufL[spatialDelayPosL])
                 val refFromR = spatialRefDampR.process(0, spatialDelayBufR[spatialDelayPosR])
-                spatialDelayBufL[spatialDelayPosL] = hiL
-                spatialDelayBufR[spatialDelayPosR] = hiR
+                spatialDelayBufL[spatialDelayPosL] = if (hiL.isFinite()) hiL else 0.0
+                spatialDelayBufR[spatialDelayPosR] = if (hiR.isFinite()) hiR else 0.0
                 spatialDelayPosL = if (spatialDelayPosL + 1 >= spatialDelayBufL.size) 0 else spatialDelayPosL + 1
                 spatialDelayPosR = if (spatialDelayPosR + 1 >= spatialDelayBufR.size) 0 else spatialDelayPosR + 1
-                sampleBuffer[0] = (lowL * 0.55 + lowMid * 0.50) + hiMid + hiSide + refFromR * 0.22 - refFromL * 0.06
-                sampleBuffer[1] = (lowR * 0.55 + lowMid * 0.50) + hiMid - hiSide + refFromL * 0.22 - refFromR * 0.06
+                val spL = (lowL * 0.55 + lowMid * 0.50) + hiMid + hiSide + refFromR * 0.22 - refFromL * 0.06
+                val spR = (lowR * 0.55 + lowMid * 0.50) + hiMid - hiSide + refFromL * 0.22 - refFromR * 0.06
+                sampleBuffer[0] = if (spL.isFinite()) spL else 0.0
+                sampleBuffer[1] = if (spR.isFinite()) spR else 0.0
             }
 
             // Gentle Loudness Normalization / Smart ReplayGain envelope follower
             if (useDynamicNorm && channels > 0) {
-                val instRms = sqrt(frameEnergy / channels)
-                rmsEnergy = rmsEnergy * 0.9994 + instRms * 0.0006
+                val instRms = sqrt((frameEnergy / channels).coerceAtLeast(0.0))
+                if (instRms.isFinite()) {
+                    rmsEnergy = rmsEnergy * 0.9994 + instRms * 0.0006
+                }
+                if (!rmsEnergy.isFinite()) rmsEnergy = 0.04
                 val targetRms = if (cfg.replayGainMode == ReplayGainMode.SMART) 0.16 else 0.18
                 val desiredGain = (targetRms / rmsEnergy.coerceAtLeast(0.015)).coerceIn(0.55, 1.45)
                 currentNormGain = currentNormGain * 0.998 + desiredGain * 0.002
+                if (!currentNormGain.isFinite()) currentNormGain = 1.0
             } else {
                 currentNormGain = 1.0
             }
@@ -1059,10 +1071,12 @@ class StudioAudioProcessor : BaseAudioProcessor() {
                 }
                 var out = sampleBuffer[ch] * totalGain * pan
                 // Smooth soft-knee limiter prevents harsh digital clipping on boosts
-                if (out > 0.85 || out < -0.85) {
-                    out = tanh(out * 1.02) * 0.98
+                out = if (!out.isFinite()) {
+                    0.0
+                } else if (out > 0.85 || out < -0.85) {
+                    tanh(out * 1.02) * 0.98
                 } else {
-                    out = out.coerceIn(-1.0, 1.0)
+                    out.coerceIn(-1.0, 1.0)
                 }
                 if (useFloat) {
                     outBuffer.putFloat(out.toFloat())

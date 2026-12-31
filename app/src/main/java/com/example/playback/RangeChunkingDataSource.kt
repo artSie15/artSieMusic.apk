@@ -46,6 +46,7 @@ class RangeChunkingDataSource(
     private var originalSpec: DataSpec? = null
     private var chunkingActive = false
     private var chunkOpen = false
+    private var initialPosition = 0L
     private var currentPosition = 0L
     private var remainingRequested = C.LENGTH_UNSET.toLong()
     private var knownTotalLength = C.LENGTH_UNSET.toLong()
@@ -53,6 +54,7 @@ class RangeChunkingDataSource(
     private var lastChunkRequestedLen = C.LENGTH_UNSET.toLong()
     private var bytesReadInChunk = 0L
     private var retriesForPosition = 0
+    private var consecutiveShortUnknownChunks = 0
     private var cachedResponseHeaders: Map<String, List<String>> = emptyMap()
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -63,6 +65,7 @@ class RangeChunkingDataSource(
     override fun open(dataSpec: DataSpec): Long {
         closeUpstreamQuietly()
         originalSpec = dataSpec
+        initialPosition = dataSpec.position
         currentPosition = dataSpec.position
         remainingRequested = dataSpec.length
         knownTotalLength = parseClenFromUri(dataSpec.uri)
@@ -70,6 +73,7 @@ class RangeChunkingDataSource(
         lastChunkRequestedLen = C.LENGTH_UNSET.toLong()
         bytesReadInChunk = 0L
         retriesForPosition = 0
+        consecutiveShortUnknownChunks = 0
         cachedResponseHeaders = emptyMap()
 
         val shouldChunk = shouldChunkUri(dataSpec.uri) &&
@@ -119,12 +123,14 @@ class RangeChunkingDataSource(
                 }
 
                 if (readCount != C.RESULT_END_OF_INPUT) {
-                    currentPosition += readCount
-                    bytesReadInChunk += readCount
-                    if (remainingRequested != C.LENGTH_UNSET.toLong()) {
-                        remainingRequested = (remainingRequested - readCount).coerceAtLeast(0L)
+                    if (readCount > 0) {
+                        currentPosition += readCount
+                        bytesReadInChunk += readCount
+                        if (remainingRequested != C.LENGTH_UNSET.toLong()) {
+                            remainingRequested = (remainingRequested - readCount).coerceAtLeast(0L)
+                        }
+                        retriesForPosition = 0
                     }
-                    retriesForPosition = 0
                     return readCount
                 }
 
@@ -133,19 +139,37 @@ class RangeChunkingDataSource(
                 if (knownTotalLength != C.LENGTH_UNSET.toLong() && currentPosition >= knownTotalLength) {
                     return C.RESULT_END_OF_INPUT
                 }
+                val hasMoreKnownBytes =
+                    knownTotalLength != C.LENGTH_UNSET.toLong() && currentPosition < knownTotalLength
                 if (bytesReadInChunk == 0L) {
                     if (retriesForPosition < maxChunkRetries && !Thread.currentThread().isInterrupted) {
                         retriesForPosition++
                         sleepBeforeRetry(retriesForPosition, IOException("Empty chunk at $currentPosition"))
                         continue
                     }
+                    if (hasMoreKnownBytes) {
+                        throw IOException("Premature end of stream at $currentPosition of $knownTotalLength")
+                    }
                     return C.RESULT_END_OF_INPUT
+                }
+                if (hasMoreKnownBytes) {
+                    // Server closed or truncated this range before the known end of the media.
+                    // Continue reading from currentPosition instead of silently terminating audio.
+                    consecutiveShortUnknownChunks = 0
+                    chunkIndex++
+                    continue
                 }
                 if (lastChunkRequestedLen != C.LENGTH_UNSET.toLong() &&
                     bytesReadInChunk < lastChunkRequestedLen
                 ) {
+                    if (consecutiveShortUnknownChunks < maxChunkRetries && !Thread.currentThread().isInterrupted) {
+                        consecutiveShortUnknownChunks++
+                        chunkIndex++
+                        continue
+                    }
                     return C.RESULT_END_OF_INPUT
                 }
+                consecutiveShortUnknownChunks = 0
                 chunkIndex++
             }
 
@@ -173,7 +197,8 @@ class RangeChunkingDataSource(
                 return openNextChunk()
             } catch (e: IOException) {
                 closeUpstreamQuietly()
-                if (chunkIndex > 0 && isRetryableError(e) && retriesForPosition < maxChunkRetries) {
+                val hasProgress = chunkIndex > 0 || currentPosition > initialPosition
+                if (hasProgress && isRetryableError(e) && retriesForPosition < maxChunkRetries) {
                     retriesForPosition++
                     sleepBeforeRetry(retriesForPosition, e)
                     continue
@@ -186,7 +211,7 @@ class RangeChunkingDataSource(
     @Throws(IOException::class)
     private fun openNextChunk(): Long {
         val spec = originalSpec ?: throw IOException("DataSource is closed")
-        var reqLen = if (chunkIndex == 0) initialChunkBytes else chunkBytes
+        var reqLen = if (chunkIndex == 0 && currentPosition == initialPosition) initialChunkBytes else chunkBytes
         if (remainingRequested != C.LENGTH_UNSET.toLong()) {
             reqLen = minOf(reqLen, remainingRequested)
         }
@@ -213,7 +238,7 @@ class RangeChunkingDataSource(
             knownTotalLength = docSize
         }
 
-        if (chunkIndex == 0) {
+        if (chunkIndex == 0 && currentPosition == initialPosition) {
             if (contentRange == null) {
                 // Server returned 200 OK instead of 206 Partial Content; reopen without length cap so audio isn't truncated.
                 closeUpstreamQuietly()

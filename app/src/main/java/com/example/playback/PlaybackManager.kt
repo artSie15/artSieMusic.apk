@@ -144,6 +144,7 @@ class PlaybackManager(
     private var voiceDuckingActive = false
     private var preDuckVolumePercent: Int? = null
     private var volumeFadeJob: Job? = null
+    private var leadInJob: Job? = null
     private var lastSkipSilenceApplied: Boolean? = null
     private var lastDolbyAtmosApplied: Boolean? = null
     private var pendingPreferredOutputDevice: DetectedOutputDevice? = null
@@ -529,6 +530,11 @@ class PlaybackManager(
                     }
                 }
                 updateBufferingStateAndWatchdog(player)
+                val actuallyPlaying = player.isPlaying
+                if (actuallyPlaying != _uiState.value.isPlaying) {
+                    _uiState.value = _uiState.value.copy(isPlaying = actuallyPlaying)
+                    if (actuallyPlaying) startPositionTicker() else positionTickerJob?.cancel()
+                }
                 if (playbackState == Player.STATE_ENDED &&
                     (prefs.autoplayMode != AutoplayMode.OFF || prefs.continueToNextAlbum)
                 ) {
@@ -898,12 +904,16 @@ class PlaybackManager(
         val upcoming = if (idx + 1 < queue.size) queue.subList(idx + 1, queue.size) else emptyList()
         val rateChanged = audioPipeline.planPath(current, upcoming, prefs)
         if (rateChanged && prefs.leadInSilenceMs > 0) {
-            scope.launch {
+            leadInJob?.cancel()
+            leadInJob = scope.launch {
                 val ctrl = controller ?: return@launch
-                val savedVol = ctrl.volume
-                ctrl.volume = 0f
+                if (volumeFadeJob?.isActive != true) {
+                    ctrl.volume = 0f
+                }
                 delay(prefs.leadInSilenceMs.toLong())
-                ctrl.volume = savedVol
+                if (volumeFadeJob?.isActive != true) {
+                    ctrl.volume = targetEffectiveVolume()
+                }
                 audioPipeline.clearLeadInFlag()
             }
         }
@@ -2118,6 +2128,7 @@ class PlaybackManager(
         durationMs: Long,
         onComplete: (() -> Unit)? = null
     ) {
+        leadInJob?.cancel()
         volumeFadeJob?.cancel()
         val ctrl = controller ?: run {
             onComplete?.invoke()
@@ -2303,6 +2314,13 @@ class PlaybackManager(
             while (true) {
                 val ctrl = controller
                 if (ctrl != null) {
+                    val isCurrentlyPlaying = ctrl.isPlaying
+                    if (!isCurrentlyPlaying) {
+                        if (_uiState.value.isPlaying) {
+                            _uiState.value = _uiState.value.copy(isPlaying = false)
+                        }
+                        break
+                    }
                     val pos = ctrl.currentPosition.coerceAtLeast(0L)
                     if (pos != _positionMs.value) {
                         _positionMs.value = pos
@@ -2311,24 +2329,28 @@ class PlaybackManager(
                     if (dur > 0 && dur != _uiState.value.durationMs) {
                         _uiState.value = _uiState.value.copy(durationMs = dur)
                     }
-                    // Smooth crossfade-out near end of track when enabled
+                    // Smooth crossfade-out near end of track when enabled; otherwise self-heal
+                    // volume if a prior fade or lead-in left controller volume silenced.
                     val cfMs = prefs.crossfadeSeconds * 1000L
-                    if (cfMs > 0L &&
-                        dur > cfMs + 3000L &&
-                        ctrl.isPlaying &&
-                        ctrl.hasNextMediaItem() &&
-                        volumeFadeJob?.isActive != true
-                    ) {
-                        val remainingMs = (dur - pos).coerceAtLeast(0L)
-                        if (remainingMs <= cfMs) {
-                            val cfFactor = (remainingMs.toFloat() / cfMs.toFloat()).coerceIn(0.08f, 1f)
-                            ctrl.volume = (targetEffectiveVolume() * cfFactor).coerceIn(0f, 1f)
-                        } else if (sleepFadeMultiplier >= 0.999f) {
-                            ctrl.volume = targetEffectiveVolume()
+                    if (volumeFadeJob?.isActive != true && leadInJob?.isActive != true) {
+                        val expectedVol = targetEffectiveVolume()
+                        if (cfMs > 0L &&
+                            dur > cfMs + 3000L &&
+                            ctrl.hasNextMediaItem()
+                        ) {
+                            val remainingMs = (dur - pos).coerceAtLeast(0L)
+                            if (remainingMs <= cfMs) {
+                                val cfFactor = (remainingMs.toFloat() / cfMs.toFloat()).coerceIn(0.08f, 1f)
+                                ctrl.volume = (expectedVol * cfFactor).coerceIn(0f, 1f)
+                            } else if (kotlin.math.abs(ctrl.volume - expectedVol) > 0.01f) {
+                                ctrl.volume = expectedVol
+                            }
+                        } else if (kotlin.math.abs(ctrl.volume - expectedVol) > 0.01f) {
+                            ctrl.volume = expectedVol
                         }
                     }
                 }
-                delay(if (controller?.isPlaying == true) 33L else 200L)
+                delay(33L)
             }
         }
     }
