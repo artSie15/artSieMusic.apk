@@ -13,7 +13,12 @@ import com.example.data.model.SourceTestResult
 import com.example.data.model.Track
 import com.example.data.model.toHomeShelfItem
 import com.example.playback.DiagnosticLogger
+import com.example.playback.PlaybackErrorBucket
+import com.example.playback.PlaybackErrorClassifier
+import com.example.playback.PlaybackEventLogger
+import com.example.playback.RetryPolicy
 import com.example.playback.StreamCacheProvider
+import com.example.playback.TtlCooldownMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +27,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,7 +83,8 @@ class OpenMusicRepository(
     private val prewarmSemaphore = Semaphore(2)
     private val streamCache = ConcurrentHashMap<String, CachedStreamEntry>()
     private val canonicalUriById = ConcurrentHashMap<String, String>()
-    private val failedUrlsByTrackId = ConcurrentHashMap<String, MutableSet<String>>()
+    private val eventLogger = PlaybackEventLogger { tag, msg -> logger.log(tag, msg) }
+    private val failedUrlsByTrackId = ConcurrentHashMap<String, TtlCooldownMap>()
     private val inFlightResolves = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Result<ResolvedAudioStream>>>()
     private val mixRotationCounter = AtomicInteger(0)
 
@@ -392,7 +401,7 @@ class OpenMusicRepository(
         val provider = track.openMusicProvider ?: return null
         val cacheId = track.openMusicCacheId ?: return null
         val normalized = normalizeIncomingTrack(track)
-        val failed = failedUrlsByTrackId[cacheId].orEmpty()
+        val failed = failedUrlsByTrackId[cacheId]?.activeKeys().orEmpty()
 
         val entry = streamCache[cacheId]
         val now = System.currentTimeMillis()
@@ -433,16 +442,40 @@ class OpenMusicRepository(
         return streamCacheProvider.isOpeningBuffered(cacheId, entry.resolved.streamUrl)
     }
 
-    fun markStreamFailed(track: Track) {
+    fun markStreamFailed(
+        track: Track,
+        failedUrl: String? = track.uri,
+        cooldownTtlMs: Long = DEFAULT_COOLDOWN_TTL_MS,
+        httpStatus: Int? = null,
+        reason: String = "permanent"
+    ) {
         val cacheId = track.openMusicCacheId ?: return
-        if (track.uri.startsWith("http://") || track.uri.startsWith("https://")) {
-            failedUrlsByTrackId.getOrPut(cacheId) { ConcurrentHashMap.newKeySet() }.add(track.uri)
-            streamCacheProvider.evictStreamKey(cacheId, track.uri)
-            logger.log("OpenMusic", "Marked stream failed for $cacheId (${ServerUrlValidator.redactForLog(track.uri)})")
+        val safeTtl = cooldownTtlMs.coerceIn(MIN_COOLDOWN_TTL_MS, MAX_COOLDOWN_TTL_MS)
+        val targetUrl = failedUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: track.uri.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        if (!targetUrl.isNullOrBlank()) {
+            val map = failedUrlsByTrackId.getOrPut(cacheId) {
+                TtlCooldownMap(
+                    defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                    minTtlMs = MIN_COOLDOWN_TTL_MS,
+                    maxTtlMs = MAX_COOLDOWN_TTL_MS
+                )
+            }
+            map.put(targetUrl, safeTtl)
+            streamCacheProvider.evictStreamKey(cacheId, targetUrl)
+            eventLogger.logCooldownAdd(
+                trackId = cacheId,
+                url = targetUrl,
+                httpStatus = httpStatus,
+                attempt = map.activeKeys().size,
+                remainingBufferMs = 0L,
+                ttlMs = safeTtl,
+                reason = reason
+            )
         }
         val entry = streamCache[cacheId]
         if (entry != null) {
-            val failed = failedUrlsByTrackId[cacheId].orEmpty()
+            val failed = failedUrlsByTrackId[cacheId]?.activeKeys().orEmpty()
             if (pickPlayableUrl(entry.resolved, failed) == null) {
                 streamCache.remove(cacheId)
                 removeReadyTrackId(cacheId)
@@ -464,7 +497,7 @@ class OpenMusicRepository(
         val cacheId = track.openMusicCacheId
             ?: return@withContext Result.failure(IOException("Missing track identifier."))
         val normalized = normalizeIncomingTrack(track)
-        val failed = failedUrlsByTrackId[cacheId].orEmpty()
+        val failed = failedUrlsByTrackId[cacheId]?.activeKeys().orEmpty()
 
         if (!forceRefresh && streamCacheProvider.isDeviceOffline()) {
             offlineCachedTrackFallback(normalized, cacheId)?.let { cachedHit ->
@@ -503,18 +536,74 @@ class OpenMusicRepository(
 
         // For Internet Archive & Jamendo, verify and seed opening 64 KB so ExoPlayer starts cleanly & fails over across mirrors.
         var lastCandidate = primary
-        for (candidate in candidates.take(4)) {
+        for ((idx, candidate) in candidates.take(4).withIndex()) {
+            currentCoroutineContext().ensureActive()
             lastCandidate = candidate
-            val ok = streamCacheProvider.verifyAndSeedOpening(cacheId, candidate)
-            if (ok) {
+            var attempt = 0
+            var probeResult: Result<Unit> = Result.failure(IOException("Probe skipped"))
+            while (attempt < 2) {
+                attempt++
+                probeResult = streamCacheProvider.verifyAndSeedOpeningResult(cacheId, candidate)
+                if (probeResult.isSuccess) break
+                val classification = PlaybackErrorClassifier.classifyThrowable(probeResult.exceptionOrNull())
+                if (classification.bucket == PlaybackErrorBucket.TRANSIENT && attempt < 2) {
+                    val delayMs = RetryPolicy.computeBackoffDelayMs(
+                        attempt = attempt,
+                        baseDelayMs = 250L,
+                        maxDelayMs = 2_000L,
+                        retryAfterMs = classification.retryAfterMs
+                    )
+                    eventLogger.logRetry(
+                        trackId = cacheId,
+                        url = candidate,
+                        httpStatus = classification.httpStatus,
+                        attempt = attempt,
+                        remainingBufferMs = 0L,
+                        delayMs = delayMs,
+                        reason = classification.reason
+                    )
+                    delay(delayMs)
+                    continue
+                }
+                break
+            }
+            if (probeResult.isSuccess) {
                 addReadyTrackId(cacheId)
                 val updated = applyResolved(normalized, resolved, candidate)
                 onStreamResolved?.invoke(cacheId, candidate, updated.codec, updated.bitrateKbps)
+                if (idx > 0) {
+                    eventLogger.logFallbackUsed(
+                        trackId = cacheId,
+                        source = "${provider.id}_mirror_$idx",
+                        attempt = idx + 1,
+                        remainingBufferMs = 0L,
+                        reason = "primary_mirror_failed"
+                    )
+                }
                 logger.log("OpenMusic", "Verified ${provider.id} stream $cacheId -> ${ServerUrlValidator.redactForLog(candidate)}")
                 return@withContext Result.success(updated)
             } else {
-                failedUrlsByTrackId.getOrPut(cacheId) { ConcurrentHashMap.newKeySet() }.add(candidate)
-                logger.log("OpenMusic", "Mirror probe failed ${provider.id} $cacheId -> ${ServerUrlValidator.redactForLog(candidate)}")
+                val classification = PlaybackErrorClassifier.classifyThrowable(probeResult.exceptionOrNull())
+                if (classification.bucket == PlaybackErrorBucket.PERMANENT) {
+                    val ttlMap = failedUrlsByTrackId.getOrPut(cacheId) {
+                        TtlCooldownMap(
+                            defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                            minTtlMs = MIN_COOLDOWN_TTL_MS,
+                            maxTtlMs = MAX_COOLDOWN_TTL_MS
+                        )
+                    }
+                    ttlMap.put(candidate, DEFAULT_COOLDOWN_TTL_MS)
+                    eventLogger.logCooldownAdd(
+                        trackId = cacheId,
+                        url = candidate,
+                        httpStatus = classification.httpStatus,
+                        attempt = attempt,
+                        remainingBufferMs = 0L,
+                        ttlMs = DEFAULT_COOLDOWN_TTL_MS,
+                        reason = classification.reason
+                    )
+                }
+                logger.log("OpenMusic", "Mirror probe failed ${provider.id} $cacheId (${classification.bucket}/${classification.reason}) -> ${ServerUrlValidator.redactForLog(candidate)}")
             }
         }
 
@@ -816,7 +905,7 @@ class OpenMusicRepository(
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             val cached = streamCache[cacheId]
-            val failed = failedUrlsByTrackId[cacheId].orEmpty()
+            val failed = failedUrlsByTrackId[cacheId]?.activeKeys().orEmpty()
             if (cached != null && now - cached.cachedAtMs < STREAM_CACHE_TTL_MS &&
                 pickPlayableUrl(cached.resolved, failed) != null
             ) {
@@ -947,5 +1036,8 @@ class OpenMusicRepository(
     companion object {
         private const val STREAM_CACHE_TTL_MS = 30L * 60L * 1000L
         private const val LOSSY_VISIBLE_PREFETCH_BYTES = 192L * 1024L
+        private const val DEFAULT_COOLDOWN_TTL_MS = 120_000L
+        private const val MIN_COOLDOWN_TTL_MS = 60_000L
+        private const val MAX_COOLDOWN_TTL_MS = 300_000L
     }
 }

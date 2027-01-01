@@ -9,6 +9,12 @@ import com.example.data.model.HomeFeedData
 import com.example.data.model.HomeShelfItem
 import com.example.data.model.VideoQualityOption
 import com.example.playback.DiagnosticLogger
+import com.example.playback.PlaybackErrorBucket
+import com.example.playback.PlaybackErrorClassifier
+import com.example.playback.PlaybackEventLogger
+import com.example.playback.PlaybackTimeouts
+import com.example.playback.RetryPolicy
+import com.example.playback.StreamHttpException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -16,7 +22,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -78,16 +86,18 @@ class InnerTubeClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val eventLogger = PlaybackEventLogger { tag, msg -> logger.log(tag, msg) }
+
     private val http: OkHttpClient = sharedHttpClient ?: OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
     private val fallbackHttp: OkHttpClient = http.newBuilder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.FALLBACK_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.FALLBACK_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     private val probeHttp: OkHttpClient = http.newBuilder()
@@ -97,8 +107,8 @@ class InnerTubeClient(
                 maxRequestsPerHost = 8
             }
         )
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.PROBE_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.PROBE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -1141,15 +1151,32 @@ class InnerTubeClient(
         fun onProfileFailure(profile: PlayerClientProfile, err: Throwable) {
             lastError = err
             val msg = err.message.orEmpty()
+            val classification = PlaybackErrorClassifier.classifyThrowable(err)
+            val isExplicitClientBlock = isBotCheckError(msg) ||
+                classification.httpStatus == 400 ||
+                classification.httpStatus == 404 ||
+                classification.httpStatus == 410 ||
+                classification.httpStatus == 451
             val shouldCooldown = if (preferVideo) {
-                msg.contains("HTTP 403") || msg.contains("HTTP 400")
+                classification.bucket == PlaybackErrorBucket.PERMANENT && isExplicitClientBlock
             } else {
-                isBotCheckError(msg) || msg.contains("HTTP 403") || msg.contains("HTTP 400") || msg.contains("Playability")
+                classification.bucket == PlaybackErrorBucket.PERMANENT && (isExplicitClientBlock || msg.contains("Playability"))
             }
             if (shouldCooldown) {
-                cooldownMap[profile.clientName] = System.currentTimeMillis() + CLIENT_COOLDOWN_MS
+                val baseTtl = classification.retryAfterMs?.takeIf { it > 0L } ?: CLIENT_COOLDOWN_MS
+                val ttlMs = baseTtl.coerceIn(CLIENT_COOLDOWN_MIN_MS, CLIENT_COOLDOWN_MAX_MS)
+                cooldownMap[profile.clientName] = System.currentTimeMillis() + ttlMs
+                eventLogger.logCooldownAdd(
+                    trackId = videoId,
+                    url = "client://${profile.clientName}",
+                    httpStatus = classification.httpStatus,
+                    attempt = 1,
+                    remainingBufferMs = 0L,
+                    ttlMs = ttlMs,
+                    reason = classification.reason
+                )
             }
-            logger.log("InnerTube", "${profile.clientName} failed for $videoId: $msg")
+            logger.log("InnerTube", "${profile.clientName} failed for $videoId (${classification.bucket}/${classification.httpStatus ?: -1}): $msg")
         }
 
         suspend fun resolveDirectStream(): ResolvedAudioStream? {
@@ -1270,6 +1297,8 @@ class InnerTubeClient(
                 }
             }
 
+            currentCoroutineContext().ensureActive()
+
             // Pure-HTTP Watch HTML fallback (avoids headless WebView / Chromium renderer processes)
             val watchPageResult = runCatching {
                 resolveViaWatchHtmlFallback(
@@ -1287,41 +1316,56 @@ class InnerTubeClient(
                 return watchPageResult
             }
 
-            // Parallel Piped/Invidious (+ Open-Catalog audio-only fallback when not requesting video)
-            val fallbackStream = coroutineScope {
-                val publicDeferred = async {
-                    runCatching {
-                        resolveViaPublicFallbacks(
-                            videoId = videoId,
-                            timeoutMs = if (preferVideo) 6_500L else 2_500L,
-                            excludedClients = excludedClients,
-                            excludedUrls = excludedUrls,
-                            preferVideo = preferVideo,
-                            preferredHeightPx = preferredHeightPx
-                        )
-                    }.getOrNull()
-                }
-                if (preferVideo) {
-                    publicDeferred.await()
-                } else {
-                    val openDeferred = async {
-                        runCatching {
-                            openAudioFallbackResolver.resolve(
-                                videoId = videoId,
-                                trackTitle = trackTitle,
-                                trackArtist = trackArtist,
-                                trackDurationMs = trackDurationMs,
-                                excludedUrls = excludedUrls
-                            )
-                        }.getOrNull()
-                    }
-                    publicDeferred.await()?.also {
-                        openDeferred.cancel()
-                    } ?: openDeferred.await()
-                }
+            currentCoroutineContext().ensureActive()
+
+            // Exhaust Piped/Invidious direct stream fallbacks BEFORE triggering fallback catalog search.
+            val publicFallback = runCatching {
+                resolveViaPublicFallbacks(
+                    videoId = videoId,
+                    timeoutMs = if (preferVideo) 6_500L else 3_000L,
+                    excludedClients = excludedClients,
+                    excludedUrls = excludedUrls,
+                    preferVideo = preferVideo,
+                    preferredHeightPx = preferredHeightPx
+                )
+            }.getOrNull()
+            if (publicFallback != null) {
+                eventLogger.logFallbackUsed(
+                    trackId = videoId,
+                    source = publicFallback.clientUsed,
+                    httpStatus = PlaybackErrorClassifier.classifyThrowable(lastError).httpStatus,
+                    attempt = clientProfiles.size + 1,
+                    remainingBufferMs = 0L,
+                    reason = "primary_profiles_exhausted"
+                )
+                return publicFallback
             }
-            if (fallbackStream != null) {
-                return fallbackStream
+
+            currentCoroutineContext().ensureActive()
+
+            // Gated fallback catalog search: only runs after ALL primary InnerTube profiles,
+            // cross-client pairing, Watch-HTML, and public Piped/Invidious candidates are exhausted.
+            if (!preferVideo) {
+                val openFallback = runCatching {
+                    openAudioFallbackResolver.resolve(
+                        videoId = videoId,
+                        trackTitle = trackTitle,
+                        trackArtist = trackArtist,
+                        trackDurationMs = trackDurationMs,
+                        excludedUrls = excludedUrls
+                    )
+                }.getOrNull()
+                if (openFallback != null) {
+                    eventLogger.logFallbackUsed(
+                        trackId = videoId,
+                        source = openFallback.clientUsed,
+                        httpStatus = PlaybackErrorClassifier.classifyThrowable(lastError).httpStatus,
+                        attempt = clientProfiles.size + 2,
+                        remainingBufferMs = 0L,
+                        reason = "all_primary_and_public_candidates_exhausted"
+                    )
+                    return openFallback
+                }
             }
             return null
         }
@@ -1373,6 +1417,7 @@ class InnerTubeClient(
         // Alternate Music Video search fallback: if the original videoId (often an audio-only Topic track
         // or age/embed-restricted clip) failed on all extractors, search YouTube for a matching playable video.
         if (preferVideo && allowAlternateVideoSearch && !trackTitle.isNullOrBlank()) {
+            currentCoroutineContext().ensureActive()
             val alternates = findAlternateVideoCandidates(
                 title = trackTitle,
                 artist = trackArtist.orEmpty(),
@@ -1381,7 +1426,16 @@ class InnerTubeClient(
                 maxResults = 3
             )
             for (alt in alternates) {
+                currentCoroutineContext().ensureActive()
                 val altId = alt.videoId ?: continue
+                eventLogger.logFallbackUsed(
+                    trackId = videoId,
+                    source = "alternate_music_video:$altId",
+                    httpStatus = PlaybackErrorClassifier.classifyThrowable(lastError).httpStatus,
+                    attempt = 1,
+                    remainingBufferMs = 0L,
+                    reason = "primary_video_exhausted"
+                )
                 logger.log("InnerTube", "Trying alternate music video $altId ('${alt.title}') for failed $videoId")
                 val altRes = resolveAudioStreamInternal(
                     videoId = altId,
@@ -3848,10 +3902,11 @@ class InnerTubeClient(
         http.newCall(builder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                if (resp.code == 401 || resp.code == 403 || resp.code == 400) {
-                    logger.log("InnerTube", "HTTP ${resp.code} on ${url.substringBefore('?')} (client=$clientNameHeader)")
+                val retryAfterMs = RetryPolicy.parseRetryAfterMs(resp.header("Retry-After"))
+                if (resp.code == 401 || resp.code == 403 || resp.code == 400 || resp.code == 429 || resp.code == 503) {
+                    logger.log("InnerTube", "HTTP ${resp.code} on ${url.substringBefore('?')} (client=$clientNameHeader, retryAfterMs=${retryAfterMs ?: -1})")
                 }
-                error("InnerTube HTTP ${resp.code}")
+                throw StreamHttpException(resp.code, retryAfterMs, "InnerTube HTTP ${resp.code}")
             }
             val parsed = json.parseToJsonElement(raw).jsonObject
             extractAndCacheVisitorData(parsed)
@@ -4015,7 +4070,9 @@ class InnerTubeClient(
         }
 
         private const val YTM_SEARCH_VIDEOS_PARAMS = "EgWKAQIQAWoKEAMQBBAJEAoQBQ=="
-        private const val CLIENT_COOLDOWN_MS = 45_000L
+        private const val CLIENT_COOLDOWN_MS = 90_000L
+        private const val CLIENT_COOLDOWN_MIN_MS = 60_000L
+        private const val CLIENT_COOLDOWN_MAX_MS = 300_000L
         private const val CIPHER_INVALIDATE_COOLDOWN_MS = 2 * 60_000L
         private const val HEDGED_REQUEST_DELAY_MS = 120L
         private const val REMAINING_PROFILE_STAGGER_MS = 180L

@@ -156,8 +156,8 @@ class ArtSongPlaybackService : MediaLibraryService() {
             appContainer.streamCacheProvider.buildCacheDataSourceFactory()
         } else {
             val baseHttpClient = OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
+                .connectTimeout(PlaybackTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(PlaybackTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)
                 .pingInterval(20, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
@@ -179,24 +179,28 @@ class ArtSongPlaybackService : MediaLibraryService() {
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
 
-        // Retry transient network hiccups quickly; fail fast on expired/fatal HTTP statuses
-        // so PlaybackManager immediately refreshes the signed stream URL.
-        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
+        // Classify into 3 buckets: retry TRANSIENT with jittered exponential backoff (respecting Retry-After);
+        // fail fast on STALE_AUTH (401/403) and PERMANENT (404/410/451/parser/codec) so PlaybackManager handles URL refresh or cooldown.
+        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val cause = loadErrorInfo.exception
-                if (cause is HttpDataSource.InvalidResponseCodeException) {
-                    val code = cause.responseCode
-                    if (code == 400 || code == 401 || code == 403 || code == 404 || code == 410 || code == 416) {
-                        return C.TIME_UNSET
-                    }
+                if (cause is ParserException || cause is FileNotFoundException) {
+                    return C.TIME_UNSET
                 }
                 if (cause is DataSourceException && cause.reason == DataSourceException.POSITION_OUT_OF_RANGE) {
                     return C.TIME_UNSET
                 }
-                if (cause is ParserException || cause is FileNotFoundException) {
-                    return C.TIME_UNSET
+                val classification = PlaybackErrorClassifier.classifyThrowable(cause)
+                return when (classification.bucket) {
+                    PlaybackErrorBucket.TRANSIENT -> RetryPolicy.computeBackoffDelayMs(
+                        attempt = loadErrorInfo.errorCount,
+                        baseDelayMs = 350L,
+                        maxDelayMs = 4_000L,
+                        retryAfterMs = classification.retryAfterMs
+                    )
+                    PlaybackErrorBucket.STALE_AUTH,
+                    PlaybackErrorBucket.PERMANENT -> C.TIME_UNSET
                 }
-                return ((loadErrorInfo.errorCount - 1) * 400L).coerceAtMost(2_500L)
             }
         }
 

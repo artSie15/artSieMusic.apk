@@ -32,11 +32,13 @@ import com.example.data.model.VideoQualityOption
 import com.example.data.remote.InnerTubeClient
 import com.example.data.remote.YouTubeVideoSearchHelper
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,14 +125,35 @@ class PlaybackManager(
     private var seekResolveJob: Job? = null
     private var lookaheadJob: Job? = null
     private var bufferingWatchdogJob: Job? = null
+    private var activeRetryJob: Job? = null
     private var videoResolveJob: Job? = null
     private var videoQualitiesJob: Job? = null
     private var isResolvingActiveTrack = false
     private var isBufferingActiveTrack = false
     private var lastPlaybackBusyReported = false
     private var stallRecoveryCount = 0
-    private val retryCountByTrackId = mutableMapOf<String, Int>()
-    private val videoRetryCountByTrackId = mutableMapOf<String, Int>()
+    @Volatile private var trackTransitionGeneration: Long = 0L
+    private var healthyProgressTrackId: String? = null
+    private var healthyProgressUrl: String? = null
+    private var healthyProgressAnchorPosMs: Long = 0L
+    private var healthyProgressResetDoneForActive: Boolean = false
+    internal val eventLogger = PlaybackEventLogger { tag, msg -> logger.log(tag, msg) }
+    internal val sourceStateMachine = PlaybackSourceStateMachine(
+        maxTransientRetries = 3,
+        maxAuthRefreshes = 2,
+        healthyPlaybackThresholdMs = HEALTHY_PLAYBACK_THRESHOLD_MS,
+        defaultCooldownTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+        minCooldownTtlMs = MIN_COOLDOWN_TTL_MS,
+        maxCooldownTtlMs = MAX_COOLDOWN_TTL_MS
+    )
+    private val videoSourceStateMachine = PlaybackSourceStateMachine(
+        maxTransientRetries = 2,
+        maxAuthRefreshes = 2,
+        healthyPlaybackThresholdMs = HEALTHY_PLAYBACK_THRESHOLD_MS,
+        defaultCooldownTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+        minCooldownTtlMs = MIN_COOLDOWN_TTL_MS,
+        maxCooldownTtlMs = MAX_COOLDOWN_TTL_MS
+    )
     private val audioTrackBackupById = mutableMapOf<String, Track>()
     private val resolvedVideoUrlById = mutableMapOf<String, String>()
     private val selectedVideoHeightById = mutableMapOf<String, Int>()
@@ -213,13 +236,60 @@ class PlaybackManager(
             !artTrackOnly &&
             !activePrefs.preferMusicOnly
     var onStreamPlaybackError: ((Track) -> Unit)? = null
+    var onStreamPlaybackErrorWithDetails: ((Track, String, Long, Int?, String) -> Unit)? = null
     var onStreamPlaybackSuccess: ((Track) -> Unit)? = null
     var onVideoStreamPlaybackError: ((Track, String?) -> Unit)? = null
+    var onVideoStreamPlaybackErrorWithDetails: ((Track, String?, Long, Int?, String) -> Unit)? = null
     var onVideoStreamPlaybackSuccess: ((Track) -> Unit)? = null
     var onPlaybackBusyChanged: ((Boolean) -> Unit)? = null
     var onCancelPrewarmForVideo: ((String) -> Unit)? = null
     var onPrebufferNextTrack: ((Track) -> Unit)? = null
     var onCachePlayedTrackForOffline: ((Track) -> Unit)? = null
+
+    private fun cancelInFlightTrackWork(reason: String = "track_skip") {
+        trackTransitionGeneration++
+        activeRetryJob?.cancel(CancellationException(reason))
+        activeRetryJob = null
+        seekResolveJob?.cancel(CancellationException(reason))
+        seekResolveJob = null
+        bufferingWatchdogJob?.cancel(CancellationException(reason))
+        bufferingWatchdogJob = null
+        videoResolveJob?.cancel(CancellationException(reason))
+        videoResolveJob = null
+        isResolvingActiveTrack = false
+        isBufferingActiveTrack = false
+        refreshPlaybackBusyState()
+    }
+
+    private fun notifyStreamCooldown(
+        track: Track,
+        failedUrl: String,
+        ttlMs: Long,
+        httpStatus: Int?,
+        reason: String
+    ) {
+        val detailed = onStreamPlaybackErrorWithDetails
+        if (detailed != null) {
+            detailed.invoke(track, failedUrl, ttlMs, httpStatus, reason)
+        } else {
+            onStreamPlaybackError?.invoke(track)
+        }
+    }
+
+    private fun notifyVideoStreamCooldown(
+        track: Track,
+        failedUrl: String?,
+        ttlMs: Long,
+        httpStatus: Int?,
+        reason: String
+    ) {
+        val detailed = onVideoStreamPlaybackErrorWithDetails
+        if (detailed != null) {
+            detailed.invoke(track, failedUrl, ttlMs, httpStatus, reason)
+        } else {
+            onVideoStreamPlaybackError?.invoke(track, failedUrl)
+        }
+    }
 
     fun updateLikedState(trackId: String, isLiked: Boolean, likeOrder: Int = 0) {
         lastObservedLikedIds = if (isLiked) lastObservedLikedIds + trackId else lastObservedLikedIds - trackId
@@ -346,11 +416,21 @@ class PlaybackManager(
                     bufferingWatchdogJob?.cancel()
                     refreshPlaybackBusyState()
                     _uiState.value.currentTrack?.let { active ->
-                        retryCountByTrackId.remove(active.id)
-                        if (_uiState.value.isVideoModeActive && _uiState.value.activeVideoUri != null) {
-                            videoRetryCountByTrackId.remove(active.id)
-                            onVideoStreamPlaybackSuccess?.invoke(active)
+                        val activeUrl = if (_uiState.value.isVideoModeActive && !_uiState.value.activeVideoUri.isNullOrBlank()) {
+                            _uiState.value.activeVideoUri!!
                         } else {
+                            active.uri
+                        }
+                        if (healthyProgressTrackId != active.id || healthyProgressUrl != activeUrl) {
+                            healthyProgressTrackId = active.id
+                            healthyProgressUrl = activeUrl
+                            healthyProgressAnchorPosMs = player.currentPosition.coerceAtLeast(0L)
+                            healthyProgressResetDoneForActive = false
+                        }
+                        // Only reset retry/cooldown counters after sustained healthy playback (3-5s)
+                        // for remote streams; local tracks can clear immediately.
+                        if (!isRemoteTrack(active)) {
+                            sourceStateMachine.onBytesReadOrProgress(active.id, active.uri, bytesRead = 1L)
                             onStreamPlaybackSuccess?.invoke(active)
                         }
                         recordPlayedTrackAsync(active)
@@ -449,8 +529,13 @@ class PlaybackManager(
                     else -> expectedVideoUri
                 }
                 if (!sameTrack) {
+                    cancelInFlightTrackWork("media_item_transition")
                     videoQualitiesJob?.cancel()
                     swappingVideoQualityTrackId = null
+                    healthyProgressTrackId = current?.id
+                    healthyProgressUrl = nextActiveVideoUri ?: current?.uri
+                    healthyProgressAnchorPosMs = 0L
+                    healthyProgressResetDoneForActive = false
                 }
                 val nextHistory = if (!sameTrack && prevTrack != null) {
                     (listOf(prevTrack) + _uiState.value.queueHistory.filter { it.id != prevTrack.id && it.id != current?.id })
@@ -597,8 +682,17 @@ class PlaybackManager(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                logger.log("Playback", "Player error: ${error.errorCodeName} - ${error.message}")
+                val errorGen = trackTransitionGeneration
+                val classification = PlaybackErrorClassifier.classifyThrowable(error)
+                val remainingBufferMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+                logger.log(
+                    "Playback",
+                    "Player error: ${error.errorCodeName} bucket=${classification.bucket} " +
+                        "http=${classification.httpStatus ?: -1} bufferMs=$remainingBufferMs - ${error.message}"
+                )
                 bufferingWatchdogJob?.cancel()
+                activeRetryJob?.cancel(CancellationException("superseded_by_new_error"))
+                activeRetryJob = null
                 isBufferingActiveTrack = false
                 refreshPlaybackBusyState()
 
@@ -606,8 +700,8 @@ class PlaybackManager(
                 val current = _uiState.value.queue.getOrNull(idx)
                 val resumePositionMs = player.currentPosition.coerceAtLeast(0L)
 
-                // If Video Mode failed on a resolved video stream, retry video resolution first and
-                // then gracefully fall back to audio-only so playback never breaks.
+                // If Video Mode failed on a resolved video stream, classify the error per (trackId, videoUrl):
+                // retry transient drops, refresh 403/expired URLs 1-2 times, and fall back to audio only when exhausted.
                 val failedVideoUri = _uiState.value.activeVideoUri
                 val isRecentQualitySwap = current != null &&
                     swappingVideoQualityTrackId == current.id &&
@@ -617,149 +711,347 @@ class PlaybackManager(
                     !current.hasDirectVideoContainer &&
                     (streamingVideoByHeightResolver != null || streamingVideoResolver != null)
                 ) {
-                    val vAttempts = videoRetryCountByTrackId[current.id] ?: 0
                     val activeHeight = selectedVideoHeightById[current.id] ?: _uiState.value.activeVideoHeightPx
-                    if (!failedVideoUri.isNullOrBlank()) {
-                        onVideoStreamPlaybackError?.invoke(current, failedVideoUri)
-                    }
-                    resolvedVideoUrlById.remove(current.id)
+                    val videoKeyUrl = failedVideoUri ?: current.videoStreamUrl ?: current.uri
+                    val vDecision = videoSourceStateMachine.decideAction(
+                        trackId = current.id,
+                        sourceUrl = videoKeyUrl,
+                        classification = classification,
+                        remainingBufferMs = remainingBufferMs,
+                        eventLogger = eventLogger
+                    )
                     swappingVideoQualityTrackId = null
-                    if (vAttempts < 2) {
-                        videoRetryCountByTrackId[current.id] = vAttempts + 1
-                        val transient = isTransientNetworkPlaybackError(error)
-                        val forceRefresh = !transient || vAttempts >= 1
-                        val retryHeight = if (vAttempts == 0 && activeHeight > 0) activeHeight else 0
-                        if (retryHeight == 0) {
-                            selectedVideoHeightById.remove(current.id)
-                            _uiState.value = _uiState.value.copy(isAutoVideoQuality = true)
-                        } else {
-                            selectedVideoHeightById[current.id] = retryHeight
+                    when (vDecision) {
+                        is RecoveryDecision.ContinueFromBuffer -> {
+                            return
                         }
-                        resolveAndSwitchToVideo(
-                            track = current,
-                            index = idx,
-                            forceRefresh = forceRefresh,
-                            fallbackToAudioOnFailure = true,
-                            preferredHeightPx = retryHeight
-                        )
-                        return
-                    } else {
-                        fallBackVideoToAudio(current, idx, resumePositionMs, "Video stream interrupted — switched to audio only.")
-                        return
+                        is RecoveryDecision.RetrySameUrl -> {
+                            activeRetryJob = scope.launch {
+                                delay(vDecision.delayMs)
+                                if (errorGen != trackTransitionGeneration) return@launch
+                                if (player.currentMediaItemIndex == idx &&
+                                    _uiState.value.queue.getOrNull(idx)?.id == current.id &&
+                                    !player.isPlaying &&
+                                    player.playWhenReady
+                                ) {
+                                    player.seekTo(idx, resumePositionMs)
+                                    player.prepare()
+                                    player.play()
+                                }
+                            }
+                            return
+                        }
+                        is RecoveryDecision.RefreshUrl -> {
+                            resolvedVideoUrlById.remove(current.id)
+                            val retryHeight = if (vDecision.attempt <= 1 && activeHeight > 0) activeHeight else 0
+                            if (retryHeight == 0) {
+                                selectedVideoHeightById.remove(current.id)
+                                _uiState.value = _uiState.value.copy(isAutoVideoQuality = true)
+                            } else {
+                                selectedVideoHeightById[current.id] = retryHeight
+                            }
+                            resolveAndSwitchToVideo(
+                                track = current,
+                                index = idx,
+                                forceRefresh = true,
+                                fallbackToAudioOnFailure = true,
+                                preferredHeightPx = retryHeight
+                            )
+                            return
+                        }
+                        is RecoveryDecision.CooldownAndSwitch -> {
+                            if (!failedVideoUri.isNullOrBlank()) {
+                                notifyVideoStreamCooldown(
+                                    track = current,
+                                    failedUrl = failedVideoUri,
+                                    ttlMs = vDecision.ttlMs,
+                                    httpStatus = vDecision.httpStatus,
+                                    reason = vDecision.reason
+                                )
+                            }
+                            resolvedVideoUrlById.remove(current.id)
+                            eventLogger.logFallbackUsed(
+                                trackId = current.id,
+                                source = "audio_only",
+                                httpStatus = vDecision.httpStatus,
+                                remainingBufferMs = remainingBufferMs,
+                                reason = vDecision.reason
+                            )
+                            fallBackVideoToAudio(current, idx, resumePositionMs, "Video stream interrupted — switched to audio only.")
+                            return
+                        }
                     }
                 }
 
                 val hasResolver = streamingResultResolver != null || streamingUriResolver != null
                 val isUnresolvedRemote = current != null && current.isUnresolvedRemoteUri
-                val attemptsUsed = current?.let { retryCountByTrackId[it.id] ?: 0 } ?: 0
                 val isResolvableRemote = current != null &&
                     (current.id.startsWith("ytm_") || current.isOpenMusicTrack || isUnresolvedRemote)
-                val maxFailoverAttempts = if (current?.isOpenMusicTrack == true) 3 else MAX_STREAM_FAILOVER_ATTEMPTS
 
-                // Retry the SAME stream silently at the current position on transient network errors
-                // without blacklisting a healthy URL or evicting cached bytes from SimpleCache.
-                if (!isUnresolvedRemote &&
-                    current != null &&
-                    attemptsUsed < 4 &&
-                    isTransientNetworkPlaybackError(error)
-                ) {
-                    retryCountByTrackId[current.id] = attemptsUsed + 1
-                    val backoffMs = when (attemptsUsed) {
-                        0 -> 200L
-                        1 -> 600L
-                        2 -> 1_400L
-                        else -> 2_800L
-                    }
-                    logger.log("Playback", "Transient network drop at ${resumePositionMs}ms; resuming in ${backoffMs}ms")
-                    scope.launch {
-                        delay(backoffMs)
-                        if (player.currentMediaItemIndex == idx &&
-                            _uiState.value.queue.getOrNull(idx)?.id == current.id &&
-                            !player.isPlaying &&
-                            player.playWhenReady
-                        ) {
-                            player.seekTo(idx, resumePositionMs)
-                            player.prepare()
-                            player.play()
-                        }
-                    }
-                    return
-                }
-
-                val canRetry = current != null &&
-                    isResolvableRemote &&
-                    hasResolver &&
-                    (isUnresolvedRemote || attemptsUsed < maxFailoverAttempts)
-                if (canRetry && current != null) {
-                    if (!isUnresolvedRemote) {
-                        retryCountByTrackId[current.id] = attemptsUsed + 1
-                    }
-                    _uiState.value = _uiState.value.copy(
-                        playbackError = null,
-                        requiresGoogleSignIn = false
+                if (current != null && !isUnresolvedRemote) {
+                    val decision = sourceStateMachine.decideAction(
+                        trackId = current.id,
+                        sourceUrl = current.uri,
+                        classification = classification,
+                        remainingBufferMs = remainingBufferMs,
+                        eventLogger = eventLogger
                     )
-                    scope.launch {
-                        if (player.currentMediaItemIndex != idx || player.isPlaying || !player.playWhenReady) {
-                            return@launch
+                    when (decision) {
+                        is RecoveryDecision.ContinueFromBuffer -> {
+                            // Still have buffered audio; avoid surfacing a stall or triggering fallback.
+                            return
                         }
-                        val isFatalHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-                            error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
-                            error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ||
-                            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
-                            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
-                        if (!isUnresolvedRemote && (isFatalHttp || attemptsUsed >= 2)) {
-                            onStreamPlaybackError?.invoke(current)
-                        }
-                        isResolvingActiveTrack = true
-                        refreshPlaybackBusyState()
-                        val result = try {
-                            resolveTrackResult(current, !isUnresolvedRemote)
-                        } finally {
-                            isResolvingActiveTrack = false
-                            refreshPlaybackBusyState()
-                        }
-                        val refreshed = result.getOrNull()
-                        val urlChangedOrRetriable = refreshed != null && (
-                            refreshed.uri != current.uri ||
-                                attemptsUsed <= 2 ||
-                                isUnresolvedRemote
-                            )
-                        if (refreshed != null &&
-                            !refreshed.isUnresolvedRemoteUri &&
-                            urlChangedOrRetriable
-                        ) {
-                            if (idx in 0 until player.mediaItemCount &&
-                                player.currentMediaItemIndex == idx &&
-                                !player.isPlaying &&
-                                player.playWhenReady
-                            ) {
-                                updateQueueTrackAt(idx, refreshed)
-                                player.replaceMediaItem(idx, toMediaItem(refreshed))
-                                if (resumePositionMs > 1_500L) {
-                                    player.seekTo(idx, resumePositionMs)
+                        is RecoveryDecision.RetrySameUrl -> {
+                            activeRetryJob = scope.launch {
+                                try {
+                                    delay(decision.delayMs)
+                                    ensureActive()
+                                    if (errorGen != trackTransitionGeneration) return@launch
+                                    if (player.currentMediaItemIndex == idx &&
+                                        _uiState.value.queue.getOrNull(idx)?.id == current.id &&
+                                        !player.isPlaying &&
+                                        player.playWhenReady
+                                    ) {
+                                        player.seekTo(idx, resumePositionMs)
+                                        player.prepare()
+                                        player.play()
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
                                 }
-                                player.prepare()
-                                player.play()
                             }
-                            _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
-                            return@launch
+                            return
                         }
-                        val err = result.exceptionOrNull()
-                        val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
-                        val msg = rawMsg ?: if (current.isOpenMusicTrack) {
-                            "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"}."
-                        } else {
-                            "Could not load audio stream for '${current.title}'"
+                        is RecoveryDecision.RefreshUrl -> {
+                            if (isResolvableRemote && hasResolver) {
+                                _uiState.value = _uiState.value.copy(
+                                    playbackError = null,
+                                    requiresGoogleSignIn = false
+                                )
+                                activeRetryJob = scope.launch {
+                                    try {
+                                        if (errorGen != trackTransitionGeneration ||
+                                            player.currentMediaItemIndex != idx ||
+                                            _uiState.value.queue.getOrNull(idx)?.id != current.id ||
+                                            player.isPlaying ||
+                                            !player.playWhenReady
+                                        ) {
+                                            return@launch
+                                        }
+                                        isResolvingActiveTrack = true
+                                        refreshPlaybackBusyState()
+                                        val result = try {
+                                            resolveTrackResult(current, true)
+                                        } finally {
+                                            isResolvingActiveTrack = false
+                                            refreshPlaybackBusyState()
+                                        }
+                                        ensureActive()
+                                        if (errorGen != trackTransitionGeneration ||
+                                            _uiState.value.queue.getOrNull(idx)?.id != current.id
+                                        ) {
+                                            return@launch
+                                        }
+                                        val refreshed = result.getOrNull()
+                                        if (refreshed != null && !refreshed.isUnresolvedRemoteUri) {
+                                            if (idx in 0 until player.mediaItemCount &&
+                                                player.currentMediaItemIndex == idx &&
+                                                !player.isPlaying &&
+                                                player.playWhenReady
+                                            ) {
+                                                updateQueueTrackAt(idx, refreshed)
+                                                player.replaceMediaItem(idx, toMediaItem(refreshed))
+                                                if (resumePositionMs > 1_500L) {
+                                                    player.seekTo(idx, resumePositionMs)
+                                                }
+                                                player.prepare()
+                                                player.play()
+                                            }
+                                            _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
+                                            return@launch
+                                        }
+                                        val err = result.exceptionOrNull()
+                                        val refreshClass = PlaybackErrorClassifier.classifyThrowable(err)
+                                        if (refreshClass.bucket == PlaybackErrorBucket.PERMANENT ||
+                                            sourceStateMachine.hasExhaustedRetries(current.id, current.uri)
+                                        ) {
+                                            val cooldownUntil = sourceStateMachine.markCooldownExplicit(
+                                                trackId = current.id,
+                                                sourceUrl = current.uri,
+                                                httpStatus = refreshClass.httpStatus,
+                                                remainingBufferMs = remainingBufferMs,
+                                                reason = "refresh_failed_${refreshClass.reason}",
+                                                eventLogger = eventLogger
+                                            )
+                                            val ttl = (cooldownUntil - System.currentTimeMillis()).coerceAtLeast(MIN_COOLDOWN_TTL_MS)
+                                            notifyStreamCooldown(current, current.uri, ttl, refreshClass.httpStatus, refreshClass.reason)
+                                        }
+                                        val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
+                                        val msg = rawMsg ?: if (current.isOpenMusicTrack) {
+                                            "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"}."
+                                        } else {
+                                            "Could not load audio stream for '${current.title}'"
+                                        }
+                                        eventLogger.logFallbackUsed(
+                                            trackId = current.id,
+                                            source = "queue_advance_or_error",
+                                            httpStatus = refreshClass.httpStatus,
+                                            remainingBufferMs = remainingBufferMs,
+                                            reason = refreshClass.reason
+                                        )
+                                        fallbackAfterPlayerError(
+                                            player = player,
+                                            reason = msg,
+                                            requiresSignIn = false,
+                                            autoAdvance = !current.isOpenMusicTrack
+                                        )
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    }
+                                }
+                                return
+                            }
                         }
-                        fallbackAfterPlayerError(
-                            player = player,
-                            reason = msg,
-                            requiresSignIn = false,
-                            autoAdvance = !current.isOpenMusicTrack
-                        )
+                        is RecoveryDecision.CooldownAndSwitch -> {
+                            notifyStreamCooldown(
+                                track = current,
+                                failedUrl = current.uri,
+                                ttlMs = decision.ttlMs,
+                                httpStatus = decision.httpStatus,
+                                reason = decision.reason
+                            )
+                            if (isResolvableRemote && hasResolver) {
+                                _uiState.value = _uiState.value.copy(
+                                    playbackError = null,
+                                    requiresGoogleSignIn = false
+                                )
+                                activeRetryJob = scope.launch {
+                                    try {
+                                        if (errorGen != trackTransitionGeneration ||
+                                            player.currentMediaItemIndex != idx ||
+                                            _uiState.value.queue.getOrNull(idx)?.id != current.id ||
+                                            player.isPlaying ||
+                                            !player.playWhenReady
+                                        ) {
+                                            return@launch
+                                        }
+                                        isResolvingActiveTrack = true
+                                        refreshPlaybackBusyState()
+                                        val result = try {
+                                            resolveTrackResult(current, true)
+                                        } finally {
+                                            isResolvingActiveTrack = false
+                                            refreshPlaybackBusyState()
+                                        }
+                                        ensureActive()
+                                        if (errorGen != trackTransitionGeneration ||
+                                            _uiState.value.queue.getOrNull(idx)?.id != current.id
+                                        ) {
+                                            return@launch
+                                        }
+                                        val alternate = result.getOrNull()
+                                        if (alternate != null &&
+                                            !alternate.isUnresolvedRemoteUri &&
+                                            !sourceStateMachine.isInCooldown(current.id, alternate.uri)
+                                        ) {
+                                            if (idx in 0 until player.mediaItemCount &&
+                                                player.currentMediaItemIndex == idx &&
+                                                !player.isPlaying &&
+                                                player.playWhenReady
+                                            ) {
+                                                updateQueueTrackAt(idx, alternate)
+                                                player.replaceMediaItem(idx, toMediaItem(alternate))
+                                                if (resumePositionMs > 1_500L) {
+                                                    player.seekTo(idx, resumePositionMs)
+                                                }
+                                                player.prepare()
+                                                player.play()
+                                            }
+                                            _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
+                                            return@launch
+                                        }
+                                        val err = result.exceptionOrNull()
+                                        val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
+                                        val msg = rawMsg ?: if (current.isOpenMusicTrack) {
+                                            "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"}."
+                                        } else {
+                                            "Could not load audio stream for '${current.title}'"
+                                        }
+                                        eventLogger.logFallbackUsed(
+                                            trackId = current.id,
+                                            source = "queue_advance_or_error",
+                                            httpStatus = decision.httpStatus,
+                                            remainingBufferMs = remainingBufferMs,
+                                            reason = decision.reason
+                                        )
+                                        fallbackAfterPlayerError(
+                                            player = player,
+                                            reason = msg,
+                                            requiresSignIn = false,
+                                            autoAdvance = !current.isOpenMusicTrack
+                                        )
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    }
+                                }
+                                return
+                            }
+                        }
+                    }
+                } else if (isUnresolvedRemote && hasResolver) {
+                    activeRetryJob = scope.launch {
+                        try {
+                            if (errorGen != trackTransitionGeneration ||
+                                player.currentMediaItemIndex != idx ||
+                                _uiState.value.queue.getOrNull(idx)?.id != current.id
+                            ) {
+                                return@launch
+                            }
+                            isResolvingActiveTrack = true
+                            refreshPlaybackBusyState()
+                            val result = try {
+                                resolveTrackResult(current, false)
+                            } finally {
+                                isResolvingActiveTrack = false
+                                refreshPlaybackBusyState()
+                            }
+                            ensureActive()
+                            if (errorGen != trackTransitionGeneration ||
+                                _uiState.value.queue.getOrNull(idx)?.id != current.id
+                            ) {
+                                return@launch
+                            }
+                            val resolved = result.getOrNull()
+                            if (resolved != null && !resolved.isUnresolvedRemoteUri) {
+                                if (idx in 0 until player.mediaItemCount &&
+                                    player.currentMediaItemIndex == idx &&
+                                    !player.isPlaying &&
+                                    player.playWhenReady
+                                ) {
+                                    updateQueueTrackAt(idx, resolved)
+                                    player.replaceMediaItem(idx, toMediaItem(resolved))
+                                    player.prepare()
+                                    player.play()
+                                }
+                                _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
+                                return@launch
+                            }
+                            val err = result.exceptionOrNull()
+                            val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
+                            val msg = rawMsg ?: "Could not load audio stream for '${current.title}'"
+                            fallbackAfterPlayerError(
+                                player = player,
+                                reason = msg,
+                                requiresSignIn = false,
+                                autoAdvance = !current.isOpenMusicTrack
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        }
                     }
                     return
                 }
+
                 val fallbackMsg = if (current?.isOpenMusicTrack == true) {
                     "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"} (${error.errorCodeName})."
                 } else {
@@ -791,14 +1083,17 @@ class PlaybackManager(
         }
         if (bufferingWatchdogJob?.isActive == true || current == null) return
         val trackId = current.id
+        val watchdogGen = trackTransitionGeneration
         bufferingWatchdogJob = scope.launch {
             val startPos = player.currentPosition.coerceAtLeast(0L)
             var lastBuffered = player.bufferedPosition.coerceAtLeast(0L)
             var progressExtensions = 0
-            val waitMs = if (startPos < 1_000L) 10_000L else 15_000L
+            val waitMs = if (startPos < 1_000L) 10_000L else 12_000L
 
             while (true) {
                 delay(waitMs)
+                ensureActive()
+                if (watchdogGen != trackTransitionGeneration) return@launch
                 val latest = _uiState.value.queue.getOrNull(idx)
                 if (player.playbackState != Player.STATE_BUFFERING ||
                     !player.playWhenReady ||
@@ -812,18 +1107,43 @@ class PlaybackManager(
                     return@launch
                 }
                 val curBuffered = player.bufferedPosition.coerceAtLeast(0L)
-                if (curBuffered > lastBuffered + 600L && progressExtensions < 4) {
+                val remainingBufferMs = (curBuffered - curPos).coerceAtLeast(0L)
+                // Keep playing from existing buffer during brief stalls; only escalate once buffer drains.
+                if (remainingBufferMs > 1_500L && progressExtensions < 6) {
+                    progressExtensions++
+                    continue
+                }
+                if (curBuffered > lastBuffered + 600L && progressExtensions < 6) {
                     lastBuffered = curBuffered
                     progressExtensions++
                     continue
                 }
-                if (stallRecoveryCount < 2 && !latest.isUnresolvedRemoteUri) {
-                    stallRecoveryCount++
-                    logger.log("Playback", "Buffering stall detected at ${curPos}ms; reopening stream (attempt $stallRecoveryCount)")
-                    player.seekTo(idx, curPos)
-                    player.prepare()
-                    player.play()
-                    return@launch
+                if (!latest.isUnresolvedRemoteUri) {
+                    val decision = sourceStateMachine.decideAction(
+                        trackId = latest.id,
+                        sourceUrl = latest.uri,
+                        classification = ErrorClassification(
+                            bucket = PlaybackErrorBucket.TRANSIENT,
+                            reason = "empty_buffer_stall"
+                        ),
+                        remainingBufferMs = remainingBufferMs,
+                        eventLogger = eventLogger
+                    )
+                    if (decision is RecoveryDecision.RetrySameUrl) {
+                        stallRecoveryCount++
+                        delay(decision.delayMs)
+                        ensureActive()
+                        if (watchdogGen != trackTransitionGeneration ||
+                            player.currentMediaItemIndex != idx ||
+                            _uiState.value.queue.getOrNull(idx)?.id != trackId
+                        ) {
+                            return@launch
+                        }
+                        player.seekTo(idx, curPos)
+                        player.prepare()
+                        player.play()
+                        return@launch
+                    }
                 }
                 if (stallRecoveryCount <= 2 &&
                     _uiState.value.isVideoModeActive &&
@@ -833,8 +1153,14 @@ class PlaybackManager(
                 ) {
                     stallRecoveryCount = 3
                     val stalledVideoUri = _uiState.value.activeVideoUri!!
-                    logger.log("Playback", "Persistent video stall at ${curPos}ms; refreshing video stream")
-                    onVideoStreamPlaybackError?.invoke(latest, stalledVideoUri)
+                    eventLogger.logUrlRefresh(
+                        trackId = latest.id,
+                        url = stalledVideoUri,
+                        httpStatus = null,
+                        attempt = 1,
+                        remainingBufferMs = remainingBufferMs,
+                        reason = "video_buffer_stall"
+                    )
                     resolvedVideoUrlById.remove(latest.id)
                     selectedVideoHeightById.remove(latest.id)
                     resolveAndSwitchToVideo(
@@ -851,9 +1177,14 @@ class PlaybackManager(
                     (streamingResultResolver != null || streamingUriResolver != null)
                 ) {
                     stallRecoveryCount = 3
-                    // Refresh signed stream URL WITHOUT blacklisting the active client or evicting
-                    // already-buffered bytes, so a transient stall never forces a fallback swap.
-                    logger.log("Playback", "Persistent stall at ${curPos}ms; refreshing stream URL without blacklisting")
+                    eventLogger.logUrlRefresh(
+                        trackId = latest.id,
+                        url = latest.uri,
+                        httpStatus = null,
+                        attempt = 1,
+                        remainingBufferMs = remainingBufferMs,
+                        reason = "audio_buffer_stall"
+                    )
                     isResolvingActiveTrack = true
                     refreshPlaybackBusyState()
                     val refreshed = try {
@@ -862,6 +1193,8 @@ class PlaybackManager(
                         isResolvingActiveTrack = false
                         refreshPlaybackBusyState()
                     }
+                    ensureActive()
+                    if (watchdogGen != trackTransitionGeneration) return@launch
                     if (refreshed != null &&
                         !refreshed.isUnresolvedRemoteUri &&
                         player.currentMediaItemIndex == idx &&
@@ -966,13 +1299,13 @@ class PlaybackManager(
     }
 
     private fun setQueueAndPlay(queue: List<Track>, startIndex: Int, shuffle: Boolean) {
-        queueBuildJob?.cancel()
-        seekResolveJob?.cancel()
+        queueBuildJob?.cancel(CancellationException("new_queue"))
         lookaheadJob?.cancel()
-        bufferingWatchdogJob?.cancel()
-        videoResolveJob?.cancel()
-        retryCountByTrackId.clear()
-        videoRetryCountByTrackId.clear()
+        cancelInFlightTrackWork("new_queue")
+        healthyProgressTrackId = null
+        healthyProgressUrl = null
+        healthyProgressAnchorPosMs = 0L
+        healthyProgressResetDoneForActive = false
         consecutiveFailureCount = 0
         stallRecoveryCount = 0
         val initialWorkingQueue = queue.map { item ->
@@ -1270,6 +1603,7 @@ class PlaybackManager(
             val remaining = state.queue.filterNot { it.id == trackId }
             val ctrl = controller
             if (remaining.isEmpty()) {
+                cancelInFlightTrackWork("track_removed")
                 ctrl?.stop()
                 ctrl?.clearMediaItems()
                 _positionMs.value = 0L
@@ -1486,7 +1820,7 @@ class PlaybackManager(
     }
 
     private fun seekToQueueIndexSafely(ctrl: MediaController, targetIndex: Int) {
-        seekResolveJob?.cancel()
+        cancelInFlightTrackWork("skip_to_index")
         val rawTarget = _uiState.value.queue.getOrNull(targetIndex)
         rawTarget?.let { extractVideoId(it) }?.let { onCancelPrewarmForVideo?.invoke(it) }
         val fastHit = if (rawTarget != null && rawTarget.isUnresolvedRemoteUri) {
@@ -1813,7 +2147,7 @@ class PlaybackManager(
         } else {
             selectedVideoHeightById.remove(current.id)
         }
-        videoRetryCountByTrackId[current.id] = 0
+        videoSourceStateMachine.clearForTrack(current.id)
         swappingVideoQualityTrackId = current.id
         swappingVideoQualityAtMs = System.currentTimeMillis()
         if (!current.hasDirectVideoContainer && !current.isUnresolvedRemoteUri) {
@@ -1849,7 +2183,7 @@ class PlaybackManager(
         if (liveIdx !in 0 until ctrl.mediaItemCount) return
 
         selectedVideoHeightById.remove(current.id)
-        videoRetryCountByTrackId[current.id] = 0
+        videoSourceStateMachine.clearForTrack(current.id)
         val autoCandidate = VideoQualityOption.pickDefaultLowestQuality(state.availableVideoQualities)
         if (autoCandidate != null && autoCandidate.streamUrl.isNotBlank()) {
             onVideoQualitySelected?.invoke(current, autoCandidate)
@@ -2342,6 +2676,35 @@ class PlaybackManager(
                     if (pos != _positionMs.value) {
                         _positionMs.value = pos
                     }
+                    val activeTrack = _uiState.value.currentTrack
+                    if (activeTrack != null && !healthyProgressResetDoneForActive) {
+                        val activeUrl = if (_uiState.value.isVideoModeActive && !_uiState.value.activeVideoUri.isNullOrBlank()) {
+                            _uiState.value.activeVideoUri!!
+                        } else {
+                            activeTrack.uri
+                        }
+                        if (healthyProgressTrackId == activeTrack.id &&
+                            healthyProgressUrl == activeUrl &&
+                            (pos - healthyProgressAnchorPosMs) >= HEALTHY_PLAYBACK_THRESHOLD_MS
+                        ) {
+                            healthyProgressResetDoneForActive = true
+                            if (_uiState.value.isVideoModeActive && !_uiState.value.activeVideoUri.isNullOrBlank()) {
+                                videoSourceStateMachine.onBytesReadOrProgress(
+                                    trackId = activeTrack.id,
+                                    sourceUrl = activeUrl,
+                                    playbackProgressMs = pos - healthyProgressAnchorPosMs
+                                )
+                                onVideoStreamPlaybackSuccess?.invoke(activeTrack)
+                            } else {
+                                sourceStateMachine.onBytesReadOrProgress(
+                                    trackId = activeTrack.id,
+                                    sourceUrl = activeUrl,
+                                    playbackProgressMs = pos - healthyProgressAnchorPosMs
+                                )
+                                onStreamPlaybackSuccess?.invoke(activeTrack)
+                            }
+                        }
+                    }
                     val dur = ctrl.duration
                     if (dur > 0 && dur != _uiState.value.durationMs) {
                         _uiState.value = _uiState.value.copy(durationMs = dur)
@@ -2393,18 +2756,11 @@ class PlaybackManager(
         }
     }
 
-    private fun isTransientNetworkPlaybackError(error: PlaybackException): Boolean {
-        return when (error.errorCode) {
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
-            PlaybackException.ERROR_CODE_TIMEOUT -> true
-            else -> false
-        }
-    }
-
     companion object {
-        private const val MAX_STREAM_FAILOVER_ATTEMPTS = 4
         private const val MAX_QUEUE_HISTORY = 25
+        internal const val HEALTHY_PLAYBACK_THRESHOLD_MS = 4_000L
+        internal const val DEFAULT_COOLDOWN_TTL_MS = 120_000L
+        internal const val MIN_COOLDOWN_TTL_MS = 60_000L
+        internal const val MAX_COOLDOWN_TTL_MS = 300_000L
     }
 }

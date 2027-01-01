@@ -1,0 +1,17 @@
+Please inspect the existing playback, error-handling, and source-selection code, then implement the following architecture:
+​1. Error Classification (3 Buckets)
+​Transient (same URL): timeouts, socket resets, empty buffer stalls, HTTP 429, 500, 502, 503, 504. Retry the same URL with exponential backoff + jitter (50–100%). Do not increment the blacklist/cooldown counter on the first failure.
+​Stale / Auth (refresh URL): HTTP 403, expired signatures/query params, or manifest mismatches. Re-resolve a fresh stream URL for the same track ID (1–2 times) before treating the source as bad.
+​Permanent (source invalid): HTTP 404, geo/age/copyright blocks, unplayable codecs, or repeated refresh failures. Put the source on a temporary TTL cooldown (e.g., 60–300 seconds) instead of permanently blacklisting it for the session.
+​2. Per-Track / Per-URL State Machine
+​Scope retry counts and cooldowns to (trackId, sourceUrl) rather than globally.
+​Reset retry counters as soon as bytes are read or playback advances past a healthy threshold (e.g., 3–5 seconds).
+​Keep playing from the existing buffer during brief fetch stalls; only surface a stall or trigger fallback when the buffer drains and retries are exhausted.
+​Respect Retry-After headers on 429/503 responses (with a reasonable max cap).
+​3. Timeouts & Cancellation
+​Separate connect timeouts (3–5s) from read/segment timeouts (10–15s).
+​Pass cancellation signals (AbortSignal / equivalent) into all retries, sleeps, and fetches so skipping a track cancels in-flight work cleanly and never poisons cooldown maps or fires a late fallback search.
+​4. Gated Fallback & Observability
+​Only trigger the fallback catalog search after all primary candidates for the track have exhausted retries/refreshes or are on active cooldown.
+​Add structured logging for retry, url_refresh, cooldown_add, and fallback_used (including HTTP status, attempt count, and remaining buffer) so we can verify the fix.
+​Before writing code, briefly summarize the specific files and lines in our repo where premature blacklisting or fallback currently happens, then implement the minimal, clean changes and add unit tests covering transient stalls, 403 URL refreshes, cooldown expiry, and cancellation on track skip.

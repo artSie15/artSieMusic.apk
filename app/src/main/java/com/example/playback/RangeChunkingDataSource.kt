@@ -257,8 +257,15 @@ class RangeChunkingDataSource(
 
     @Throws(IOException::class)
     private fun sleepBeforeRetry(attempt: Int, cause: IOException) {
+        val classification = PlaybackErrorClassifier.classifyThrowable(cause)
+        val delayMs = RetryPolicy.computeBackoffDelayMs(
+            attempt = attempt,
+            baseDelayMs = 250L,
+            maxDelayMs = 3_000L,
+            retryAfterMs = classification.retryAfterMs
+        )
         try {
-            Thread.sleep((250L * attempt).coerceAtMost(1_200L))
+            Thread.sleep(delayMs)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw cause
@@ -336,19 +343,10 @@ class RangeChunkingDataSource(
             return null
         }
 
-        private fun isRetryableError(e: IOException): Boolean {
+        internal fun isRetryableError(e: IOException): Boolean {
             if (Thread.currentThread().isInterrupted) return false
             if (e is InterruptedIOException && e !is SocketTimeoutException) return false
-            if (e is HttpDataSource.InvalidResponseCodeException) {
-                val code = e.responseCode
-                if (code == 400 || code == 401 || code == 403 || code == 404 || code == 410 || code == 416) {
-                    return false
-                }
-            }
-            if (e is DataSourceException && e.reason == DataSourceException.POSITION_OUT_OF_RANGE) {
-                return false
-            }
-            return true
+            return PlaybackErrorClassifier.classifyThrowable(e).bucket == PlaybackErrorBucket.TRANSIENT
         }
     }
 }

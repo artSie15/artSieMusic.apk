@@ -29,6 +29,7 @@ import com.example.data.repository.YouTubeMusicRepository
 import com.example.playback.AudioPipelineEngine
 import com.example.playback.DiagnosticLogger
 import com.example.playback.PlaybackManager
+import com.example.playback.PlaybackTimeouts
 import com.example.playback.StreamCacheProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,8 +64,8 @@ class AppContainer(application: Application) {
             }
         )
         .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
@@ -184,6 +185,25 @@ class AppContainer(application: Application) {
                 youTubeMusicRepository.markStreamFailed(failedTrack, failedTrack.uri)
             }
         }
+        onStreamPlaybackErrorWithDetails = { failedTrack, failedUrl, ttlMs, httpStatus, reason ->
+            if (failedTrack.isOpenMusicTrack) {
+                openMusicRepository.markStreamFailed(
+                    track = failedTrack,
+                    failedUrl = failedUrl,
+                    cooldownTtlMs = ttlMs,
+                    httpStatus = httpStatus,
+                    reason = reason
+                )
+            } else {
+                youTubeMusicRepository.markStreamFailed(
+                    track = failedTrack,
+                    failedUrl = failedUrl,
+                    cooldownTtlMs = ttlMs,
+                    httpStatus = httpStatus,
+                    reason = reason
+                )
+            }
+        }
         onStreamPlaybackSuccess = { activeTrack ->
             if (activeTrack.isOpenMusicTrack) {
                 openMusicRepository.clearStreamFailures(activeTrack)
@@ -193,6 +213,15 @@ class AppContainer(application: Application) {
         }
         onVideoStreamPlaybackError = { failedTrack, failedUrl ->
             youTubeMusicRepository.markVideoStreamFailed(failedTrack, failedUrl)
+        }
+        onVideoStreamPlaybackErrorWithDetails = { failedTrack, failedUrl, ttlMs, httpStatus, reason ->
+            youTubeMusicRepository.markVideoStreamFailed(
+                track = failedTrack,
+                failedUrl = failedUrl,
+                cooldownTtlMs = ttlMs,
+                httpStatus = httpStatus,
+                reason = reason
+            )
         }
         onVideoStreamPlaybackSuccess = { activeTrack ->
             youTubeMusicRepository.clearVideoStreamFailures(activeTrack)

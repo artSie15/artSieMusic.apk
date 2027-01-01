@@ -119,8 +119,8 @@ class StreamCacheProvider(
             }
         )
         .withOriginScopedAuth()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
@@ -134,8 +134,8 @@ class StreamCacheProvider(
             }
         )
         .withOriginScopedAuth()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(PlaybackTimeouts.PROBE_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PlaybackTimeouts.PROBE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -390,19 +390,22 @@ class StreamCacheProvider(
      * the opening bytes straight into [SimpleCache] in the same round-trip so ExoPlayer
      * starts immediately without repeating the initial fetch.
      */
-    fun verifyAndSeedOpening(videoId: String?, streamUrl: String): Boolean {
+    fun verifyAndSeedOpeningResult(videoId: String?, streamUrl: String): Result<Unit> {
         if (!streamUrl.startsWith("https://") && !streamUrl.startsWith("http://")) {
-            return false
+            return Result.failure(IllegalArgumentException("Unsupported stream URL scheme"))
         }
 
         if (InnerTubeClient.isHlsStreamUrl(streamUrl)) {
-            return fetchAndCacheHlsOpening(
-                playlistUrl = streamUrl,
-                targetBytes = VERIFY_SEED_BYTES,
-                factory = buildProbeCacheDataSourceFactory(),
-                depth = 0,
-                writerKey = null
-            )
+            return runCatching {
+                val ok = fetchAndCacheHlsOpening(
+                    playlistUrl = streamUrl,
+                    targetBytes = VERIFY_SEED_BYTES,
+                    factory = buildProbeCacheDataSourceFactory(),
+                    depth = 0,
+                    writerKey = null
+                )
+                if (!ok) throw java.io.IOException("HLS opening segment probe failed")
+            }
         }
 
         val cache = getOrCreateCache()
@@ -416,13 +419,14 @@ class StreamCacheProvider(
 
         if (alreadyCached) {
             // Confirm the signed URL itself is still accepted by the CDN (avoids handing ExoPlayer an expired 403 URL).
-            val ok = verifyDirectRangeFallback(streamUrl, rangeEnd = 63L)
-            if (ok) recordPrewarmedKey(trackingKey)
-            return ok
+            val probe = verifyDirectRangeFallbackResult(streamUrl, rangeEnd = 63L)
+            if (probe.isSuccess) recordPrewarmedKey(trackingKey)
+            return probe
         }
 
         cancelPrewarm(videoId)
 
+        var seedError: Throwable? = null
         val seeded = runCatching {
             var lastBytesCached = 0L
             val ds = buildProbeCacheDataSourceFactory().createDataSourceForDownloading()
@@ -454,19 +458,28 @@ class StreamCacheProvider(
                 recordPrewarmedKey(trackingKey)
             }
             finalCached > 0L || lastBytesCached > 0L
-        }.getOrDefault(false)
+        }.onFailure { seedError = it }.getOrDefault(false)
 
-        if (seeded) return true
+        if (seeded) return Result.success(Unit)
 
         // Fallback: if CacheWriter rejected headers/range or timed out on a 64KB seed, retry a lightweight
         // 1KB range check (with Origin stripped and `&range=` query param fallback for googlevideo.com).
-        return verifyDirectRangeFallback(streamUrl, rangeEnd = 1023L)
+        val fallbackProbe = verifyDirectRangeFallbackResult(streamUrl, rangeEnd = 1023L)
+        return if (fallbackProbe.isSuccess) {
+            fallbackProbe
+        } else {
+            Result.failure(fallbackProbe.exceptionOrNull() ?: seedError ?: java.io.IOException("Stream probe failed"))
+        }
     }
 
-    private fun verifyDirectRangeFallback(streamUrl: String, rangeEnd: Long): Boolean {
+    fun verifyAndSeedOpening(videoId: String?, streamUrl: String): Boolean =
+        verifyAndSeedOpeningResult(videoId, streamUrl).isSuccess
+
+    private fun verifyDirectRangeFallbackResult(streamUrl: String, rangeEnd: Long): Result<Unit> {
         val registered = StreamRequestHeadersRegistry.lookup(streamUrl)
         val ua = registered?.userAgent ?: InnerTubeClient.userAgentForStreamUrl(streamUrl)
         val origin = if (registered != null) registered.originUrl else InnerTubeClient.originForStreamUrl(streamUrl)
+        var lastError: Throwable? = null
 
         fun tryProbe(targetOrigin: String?, useQueryRange: Boolean): Boolean {
             return runCatching {
@@ -489,26 +502,35 @@ class StreamCacheProvider(
                     builder.header("Range", "bytes=0-$rangeEnd")
                 }
                 probeHttpClient.newCall(builder.build()).execute().use { resp ->
-                    if (resp.code !in 200..299) return@use false
+                    if (resp.code !in 200..299) {
+                        val retryAfterMs = RetryPolicy.parseRetryAfterMs(resp.header("Retry-After"))
+                        lastError = StreamHttpException(resp.code, retryAfterMs, "Probe HTTP ${resp.code}")
+                        return@use false
+                    }
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
                     if (contentType.startsWith("text/html") ||
                         contentType.startsWith("application/json") ||
                         contentType.startsWith("text/plain")
                     ) {
+                        lastError = java.io.IOException("Unexpected non-media response ($contentType)")
                         return@use false
                     }
-                    (resp.body?.byteStream()?.read() ?: -1) != -1
+                    val ok = (resp.body?.byteStream()?.read() ?: -1) != -1
+                    if (!ok) {
+                        lastError = java.io.IOException("Empty buffer on probe")
+                    }
+                    ok
                 }
-            }.getOrDefault(false)
+            }.onFailure { lastError = it }.getOrDefault(false)
         }
 
-        if (tryProbe(origin, useQueryRange = false)) return true
+        if (tryProbe(origin, useQueryRange = false)) return Result.success(Unit)
         if (InnerTubeClient.isGoogleVideoPlaybackUrl(streamUrl)) {
-            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = false)) return true
-            if (tryProbe(origin, useQueryRange = true)) return true
-            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = true)) return true
+            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = false)) return Result.success(Unit)
+            if (tryProbe(origin, useQueryRange = true)) return Result.success(Unit)
+            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = true)) return Result.success(Unit)
         }
-        return false
+        return Result.failure(lastError ?: java.io.IOException("Stream probe failed"))
     }
 
     suspend fun prebufferOpeningSegment(

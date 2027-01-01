@@ -17,7 +17,9 @@ import com.example.data.model.VideoQualityOption
 import com.example.data.remote.InnerTubeClient
 import com.example.data.remote.ResolvedAudioStream
 import com.example.playback.DiagnosticLogger
+import com.example.playback.PlaybackEventLogger
 import com.example.playback.StreamCacheProvider
+import com.example.playback.TtlCooldownMap
 import com.example.playback.VideoCompanionAudioRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -70,10 +72,11 @@ class YouTubeMusicRepository(
     private val offlineVideoUris = ConcurrentHashMap<String, String>()
     private val downloadFormatsCache = ConcurrentHashMap<String, Pair<Long, List<DownloadFormatOption>>>()
     private val playableVideoQualitiesCache = ConcurrentHashMap<String, Pair<Long, List<VideoQualityOption>>>()
-    private val failedClientsByVideoId = ConcurrentHashMap<String, MutableSet<String>>()
-    private val failedUrlsByVideoId = ConcurrentHashMap<String, MutableSet<String>>()
-    private val failedVideoClientsByVideoId = ConcurrentHashMap<String, MutableSet<String>>()
-    private val failedVideoUrlsByVideoId = ConcurrentHashMap<String, MutableSet<String>>()
+    private val eventLogger = PlaybackEventLogger { tag, msg -> logger.log(tag, msg) }
+    private val failedClientsByVideoId = ConcurrentHashMap<String, TtlCooldownMap>()
+    private val failedUrlsByVideoId = ConcurrentHashMap<String, TtlCooldownMap>()
+    private val failedVideoClientsByVideoId = ConcurrentHashMap<String, TtlCooldownMap>()
+    private val failedVideoUrlsByVideoId = ConcurrentHashMap<String, TtlCooldownMap>()
     @Volatile
     private var videoCacheLoadedFromDisk = false
     @Volatile
@@ -850,8 +853,8 @@ class YouTubeMusicRepository(
                 return Result.success(cached)
             }
         }
-        val excludedClients = if (forceRefresh) failedClientsByVideoId[videoId]?.toSet().orEmpty() else emptySet()
-        val excludedUrls = if (forceRefresh) failedUrlsByVideoId[videoId]?.toSet().orEmpty() else emptySet()
+        val excludedClients = if (forceRefresh) failedClientsByVideoId[videoId]?.activeKeys().orEmpty() else emptySet()
+        val excludedUrls = if (forceRefresh) failedUrlsByVideoId[videoId]?.activeKeys().orEmpty() else emptySet()
         return innerTubeClient.resolveAudioStream(
             videoId = videoId,
             trackTitle = trackTitle,
@@ -915,26 +918,54 @@ class YouTubeMusicRepository(
         }
     }
 
-    fun markStreamFailed(track: Track, failedUrl: String? = track.uri) {
+    fun markStreamFailed(
+        track: Track,
+        failedUrl: String? = track.uri,
+        cooldownTtlMs: Long = DEFAULT_COOLDOWN_TTL_MS,
+        httpStatus: Int? = null,
+        reason: String = "permanent"
+    ) {
         val vid = extractVideoId(track) ?: return
         val cached = streamCache.remove(vid)
         resolveAttemptedAtMs.remove(vid)
         openingBufferedAtMs.remove(vid)
         _readyStreamVideoIds.value = _readyStreamVideoIds.value - vid
-        val urlSet = failedUrlsByVideoId.getOrPut(vid) { ConcurrentHashMap.newKeySet() }
+        val safeTtl = cooldownTtlMs.coerceIn(MIN_COOLDOWN_TTL_MS, MAX_COOLDOWN_TTL_MS)
+        val urlMap = failedUrlsByVideoId.getOrPut(vid) {
+            TtlCooldownMap(
+                defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                minTtlMs = MIN_COOLDOWN_TTL_MS,
+                maxTtlMs = MAX_COOLDOWN_TTL_MS
+            )
+        }
         val urlToRecord = failedUrl?.takeIf { it.startsWith("http") }
             ?: track.uri.takeIf { it.startsWith("http") }
         if (!urlToRecord.isNullOrBlank()) {
-            urlSet.add(urlToRecord)
+            urlMap.put(urlToRecord, safeTtl)
             VideoCompanionAudioRegistry.remove(urlToRecord)
             streamCacheProvider?.evictStreamKey(vid, urlToRecord)
+            eventLogger.logCooldownAdd(
+                trackId = vid,
+                url = urlToRecord,
+                httpStatus = httpStatus,
+                attempt = urlMap.activeKeys().size,
+                remainingBufferMs = 0L,
+                ttlMs = safeTtl,
+                reason = reason
+            )
         }
-        val clientSet = failedClientsByVideoId.getOrPut(vid) { ConcurrentHashMap.newKeySet() }
-        if (urlSet.size >= 2) {
-            cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientSet.add(it) }
-            urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientSet.add(it) }
+        val activeUrls = urlMap.activeKeys()
+        val clientMap = failedClientsByVideoId.getOrPut(vid) {
+            TtlCooldownMap(
+                defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                minTtlMs = MIN_COOLDOWN_TTL_MS,
+                maxTtlMs = MAX_COOLDOWN_TTL_MS
+            )
         }
-        logger.log("YouTubeMusic", "Blacklisted failed stream URL for $vid (failedUrls=${urlSet.size}, clients=$clientSet)")
+        if (activeUrls.size >= 2) {
+            cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientMap.put(it, safeTtl) }
+            urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientMap.put(it, safeTtl) }
+        }
     }
 
     fun clearStreamFailures(track: Track) {
@@ -1184,8 +1215,8 @@ class YouTubeMusicRepository(
         }
         val cachedAltVid = videoStreamCache[vid]?.resolvedVideoId
         val targetVid = cachedAltVid?.takeIf { it.isNotBlank() } ?: vid
-        val excludedClients = if (forceRefresh) failedVideoClientsByVideoId[vid]?.toSet().orEmpty() else emptySet()
-        val excludedUrls = if (forceRefresh) failedVideoUrlsByVideoId[vid]?.toSet().orEmpty() else emptySet()
+        val excludedClients = if (forceRefresh) failedVideoClientsByVideoId[vid]?.activeKeys().orEmpty() else emptySet()
+        val excludedUrls = if (forceRefresh) failedVideoUrlsByVideoId[vid]?.activeKeys().orEmpty() else emptySet()
         val res = innerTubeClient.fetchPlayableVideoQualities(
             videoId = targetVid,
             trackDurationMs = track.durationMs,
@@ -1318,8 +1349,8 @@ class YouTubeMusicRepository(
             }
         }
 
-        val excludedClients = if (forceRefresh) failedVideoClientsByVideoId[vid]?.toSet().orEmpty() else emptySet()
-        val excludedUrls = if (forceRefresh) failedVideoUrlsByVideoId[vid]?.toSet().orEmpty() else emptySet()
+        val excludedClients = if (forceRefresh) failedVideoClientsByVideoId[vid]?.activeKeys().orEmpty() else emptySet()
+        val excludedUrls = if (forceRefresh) failedVideoUrlsByVideoId[vid]?.activeKeys().orEmpty() else emptySet()
         val resolvedResult = innerTubeClient.resolveVideoStream(
             videoId = vid,
             excludedClients = excludedClients,
@@ -1363,21 +1394,51 @@ class YouTubeMusicRepository(
         )
     }
 
-    fun markVideoStreamFailed(track: Track, failedUrl: String?) {
+    fun markVideoStreamFailed(
+        track: Track,
+        failedUrl: String?,
+        cooldownTtlMs: Long = DEFAULT_COOLDOWN_TTL_MS,
+        httpStatus: Int? = null,
+        reason: String = "video_permanent"
+    ) {
         val vid = extractVideoId(track) ?: return
         val cached = videoStreamCache.remove(vid)
         playableVideoQualitiesCache.remove(vid)
-        val urlSet = failedVideoUrlsByVideoId.getOrPut(vid) { ConcurrentHashMap.newKeySet() }
+        val safeTtl = cooldownTtlMs.coerceIn(MIN_COOLDOWN_TTL_MS, MAX_COOLDOWN_TTL_MS)
+        val urlMap = failedVideoUrlsByVideoId.getOrPut(vid) {
+            TtlCooldownMap(
+                defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                minTtlMs = MIN_COOLDOWN_TTL_MS,
+                maxTtlMs = MAX_COOLDOWN_TTL_MS
+            )
+        }
         val urlToRecord = failedUrl?.takeIf { it.startsWith("http") }
             ?: track.videoStreamUrl?.takeIf { it.startsWith("http") && !InnerTubeClient.isWatchPageUrl(it) }
         if (!urlToRecord.isNullOrBlank()) {
-            urlSet.add(urlToRecord)
+            urlMap.put(urlToRecord, safeTtl)
             streamCacheProvider?.evictStreamKey(vid, urlToRecord)
+            eventLogger.logCooldownAdd(
+                trackId = vid,
+                url = urlToRecord,
+                httpStatus = httpStatus,
+                attempt = urlMap.activeKeys().size,
+                remainingBufferMs = 0L,
+                ttlMs = safeTtl,
+                reason = reason
+            )
         }
-        val clientSet = failedVideoClientsByVideoId.getOrPut(vid) { ConcurrentHashMap.newKeySet() }
-        cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientSet.add(it) }
-        urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientSet.add(it) }
-        logger.log("YouTubeMusic", "Blacklisted failed video stream for $vid (clients=$clientSet)")
+        val activeUrls = urlMap.activeKeys()
+        val clientMap = failedVideoClientsByVideoId.getOrPut(vid) {
+            TtlCooldownMap(
+                defaultTtlMs = DEFAULT_COOLDOWN_TTL_MS,
+                minTtlMs = MIN_COOLDOWN_TTL_MS,
+                maxTtlMs = MAX_COOLDOWN_TTL_MS
+            )
+        }
+        if (activeUrls.size >= 2) {
+            cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientMap.put(it, safeTtl) }
+            urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientMap.put(it, safeTtl) }
+        }
     }
 
     fun clearVideoStreamFailures(track: Track) {
@@ -1534,6 +1595,9 @@ class YouTubeMusicRepository(
         private const val MAX_VISIBLE_PREWARM_BATCH = 24
         private const val MAX_OPENING_PREBUFFER_BATCH = 6
         private const val PREWARM_RETRY_COOLDOWN_MS = 3 * 60_000L
+        private const val DEFAULT_COOLDOWN_TTL_MS = 120_000L
+        private const val MIN_COOLDOWN_TTL_MS = 60_000L
+        private const val MAX_COOLDOWN_TTL_MS = 300_000L
 
         private val TITLE_NOISE_REGEX = Regex(
             """\((?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?|visualizer|mv|m/v)|lyric(?:s)?(?:\s*video)?|audio|hd|4k|hq|remastered(?:\s*\d{4})?|explicit|clean|live)[^)]*\)|\[(?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?|visualizer|mv|m/v)|lyric(?:s)?(?:\s*video)?|audio|hd|4k|hq|remastered(?:\s*\d{4})?|explicit|clean|live)[^]]*]""",
