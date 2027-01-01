@@ -930,9 +930,11 @@ class YouTubeMusicRepository(
             streamCacheProvider?.evictStreamKey(vid, urlToRecord)
         }
         val clientSet = failedClientsByVideoId.getOrPut(vid) { ConcurrentHashMap.newKeySet() }
-        cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientSet.add(it) }
-        urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientSet.add(it) }
-        logger.log("YouTubeMusic", "Blacklisted failed stream for $vid (clients=$clientSet)")
+        if (urlSet.size >= 2) {
+            cached?.clientUsed?.takeIf { it.isNotBlank() }?.let { clientSet.add(it) }
+            urlToRecord?.let { InnerTubeClient.extractClientTagFromStreamUrl(it) }?.let { clientSet.add(it) }
+        }
+        logger.log("YouTubeMusic", "Blacklisted failed stream URL for $vid (failedUrls=${urlSet.size}, clients=$clientSet)")
     }
 
     fun clearStreamFailures(track: Track) {

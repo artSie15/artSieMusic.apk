@@ -258,7 +258,7 @@ class RangeChunkingDataSource(
     @Throws(IOException::class)
     private fun sleepBeforeRetry(attempt: Int, cause: IOException) {
         try {
-            Thread.sleep((150L * attempt).coerceAtMost(500L))
+            Thread.sleep((250L * attempt).coerceAtMost(1_200L))
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw cause
@@ -294,7 +294,7 @@ class RangeChunkingDataSource(
     companion object {
         const val DEFAULT_INITIAL_CHUNK_BYTES = 512L * 1024L
         const val DEFAULT_CHUNK_BYTES = 1024L * 1024L
-        const val DEFAULT_MAX_CHUNK_RETRIES = 2
+        const val DEFAULT_MAX_CHUNK_RETRIES = 4
 
         internal fun isQueryRangeRequest(uri: Uri): Boolean {
             if (uri.getQueryParameter("range") != null) return true

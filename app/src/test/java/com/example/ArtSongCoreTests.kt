@@ -775,6 +775,60 @@ class ArtSongCoreTests {
     }
 
     @Test
+    fun openAudioFallbackHardRejectsMinusOneKaraokeAndNoVocalVariants() {
+        val blockedTitles = listOf(
+            "Tahanan (-1)",
+            "Tahanan -1",
+            "Tahanan (Minus One)",
+            "Tahanan [Karaoke Version]",
+            "Tahanan (Instrumental)",
+            "Tahanan (No Vocals)",
+            "Tahanan (No Voice)",
+            "Tahanan (Off Vocal)",
+            "Tahanan Vocal Removed",
+            "Tahanan Backing Track",
+            "Tahanan (Sing Along)",
+            "Tahanan (Inst.)"
+        )
+        for (badTitle in blockedTitles) {
+            val score = com.example.data.remote.OpenAudioFallbackResolver.scoreMetadataMatch(
+                targetTitle = "Tahanan",
+                targetArtist = "El Manu",
+                targetDurationMs = 195_000L,
+                candidateTitle = badTitle,
+                candidateArtist = "El Manu",
+                candidateDurationMs = 195_000L,
+                requireStrictArtist = true
+            )
+            assertEquals("Expected variant '$badTitle' to be rejected with score 0", 0, score)
+        }
+
+        // Clean original recording must still pass with high score
+        val cleanScore = com.example.data.remote.OpenAudioFallbackResolver.scoreMetadataMatch(
+            targetTitle = "Tahanan",
+            targetArtist = "El Manu",
+            targetDurationMs = 195_000L,
+            candidateTitle = "Tahanan",
+            candidateArtist = "El Manu",
+            candidateDurationMs = 196_000L,
+            requireStrictArtist = true
+        )
+        assertTrue("Expected clean original track to score well, got $cleanScore", cleanScore >= 200)
+
+        // Random karaoke uploader without artist match must be rejected on SoundCloud too
+        val noArtistScore = com.example.data.remote.OpenAudioFallbackResolver.scoreMetadataMatch(
+            targetTitle = "Tahanan",
+            targetArtist = "El Manu",
+            targetDurationMs = 195_000L,
+            candidateTitle = "Tahanan",
+            candidateArtist = "Karaoke Studio PH",
+            candidateDurationMs = 195_000L,
+            requireStrictArtist = true
+        )
+        assertEquals(0, noArtistScore)
+    }
+
+    @Test
     fun liveOpenAudioFallbackResolvesPlayableStreamsForBotGatedTracksWithoutSignIn() {
         assumeLiveNetworkEnabled()
         val http = okhttp3.OkHttpClient()

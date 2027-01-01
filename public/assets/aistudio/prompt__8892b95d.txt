@@ -1,0 +1,3 @@
+why the online tracks always got stopped then replace with the -1 or no voice audio kile karaoke version when it back to play? it is possible to play online tracks without getting stopped or pause if yes then make it, so it will only paused when i paused it,
+separate the search button to the bottom tab,
+when scrolling upward the bottom tab wil shrink to single active tab and the mini player will go down to the right side of that single tab button, and the search button is to the right side of mini player, and when scrolling downward it will back to the original position.

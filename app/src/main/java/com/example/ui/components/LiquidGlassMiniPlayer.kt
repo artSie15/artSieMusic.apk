@@ -71,6 +71,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AudioPipelineState
 import com.example.data.model.Track
@@ -115,6 +117,7 @@ fun LiquidGlassMiniPlayer(
     backdropCoordsProvider: (() -> LayoutCoordinates?)? = null,
     reduceDynamicBlur: Boolean = false,
     reduceAnimation: Boolean = false,
+    compactProgress: Float = 0f,
     modifier: Modifier = Modifier
 ) {
     val currentOnBeginDrag by rememberUpdatedState(onBeginDrag)
@@ -477,11 +480,31 @@ fun LiquidGlassMiniPlayer(
             }
 
             // 4. Foreground controls & inset liquid progress hairline
-            Column(modifier = Modifier.fillMaxWidth()) {
+            val cp = compactProgress.coerceIn(0f, 1f)
+            val rowPadStart = lerp(10.dp, 7.dp, cp)
+            val rowPadEnd = lerp(6.dp, 2.dp, cp)
+            val rowPadTop = lerp(7.dp, 4.dp, cp)
+            val rowPadBottom = lerp(7.dp, 1.dp, cp)
+            val artSize = lerp(44.dp, 38.dp, cp)
+            val artGap = lerp(12.dp, 8.dp, cp)
+            val nextFraction = (1f - cp * 1.45f).coerceIn(0f, 1f)
+            val badgeFraction = (1f - cp * 1.6f).coerceIn(0f, 1f)
+            val hairlinePadH = lerp(24.dp, 18.dp, cp)
+            val titleSize = lerp(16.sp, 14.sp, cp)
+            val titleLineHeight = lerp(20.sp, 17.sp, cp)
+            val subtitleSize = lerp(11.sp, 10.5.sp, cp)
+            val subtitleLineHeight = lerp(14.sp, 13.sp, cp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .let { base -> if (cp > 0.01f) base.height(lerp(66.dp, 56.dp, cp)) else base },
+                verticalArrangement = Arrangement.Center
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                        .weight(1f, fill = cp > 0.01f)
+                        .padding(start = rowPadStart, end = rowPadEnd, top = rowPadTop, bottom = rowPadBottom),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     ArtworkImage(
@@ -490,7 +513,7 @@ fun LiquidGlassMiniPlayer(
                         fallbackIndex = track.title.hashCode(),
                         targetSizePx = 160,
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(artSize)
                             .onGloballyPositioned { coords ->
                                 val rect = coords.boundsInRoot()
                                 val prev = lastArtworkBoundsRef[0]
@@ -515,14 +538,16 @@ fun LiquidGlassMiniPlayer(
                                 shape = CircleShape
                             )
                     )
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(artGap))
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                        verticalArrangement = Arrangement.spacedBy(if (cp > 0.5f) 0.dp else 1.dp)
                     ) {
                         Text(
                             text = track.title,
                             style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = titleSize,
+                                lineHeight = titleLineHeight,
                                 fontWeight = FontWeight.SemiBold,
                                 shadow = textShadow
                             ),
@@ -532,29 +557,47 @@ fun LiquidGlassMiniPlayer(
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(if (badgeFraction > 0.1f) 5.dp else 0.dp)
                         ) {
-                            val sourceBadge = track.onlineSourceBadge
-                            if (sourceBadge == null) {
-                                MediaTypeEmojiBadge(
-                                    videoAvailable = resolveTrackVideoAvailable(track, LocalTrackVideoAvailability.current),
-                                    compact = true
-                                )
-                            } else {
-                                val videoAvailable = if (sourceBadge.equals("Y", ignoreCase = true)) {
-                                    resolveTrackVideoAvailable(track, LocalTrackVideoAvailability.current)
-                                } else {
-                                    null
+                            if (badgeFraction > 0.02f) {
+                                Box(
+                                    modifier = Modifier
+                                        .layout { measurable, constraints ->
+                                            val placeable = measurable.measure(constraints)
+                                            val w = (placeable.width * badgeFraction).toInt()
+                                            layout(w, placeable.height) {
+                                                placeable.place(0, 0)
+                                            }
+                                        }
+                                        .graphicsLayer { alpha = badgeFraction }
+                                ) {
+                                    val sourceBadge = track.onlineSourceBadge
+                                    if (sourceBadge == null) {
+                                        MediaTypeEmojiBadge(
+                                            videoAvailable = resolveTrackVideoAvailable(track, LocalTrackVideoAvailability.current),
+                                            compact = true
+                                        )
+                                    } else {
+                                        val videoAvailable = if (sourceBadge.equals("Y", ignoreCase = true)) {
+                                            resolveTrackVideoAvailable(track, LocalTrackVideoAvailability.current)
+                                        } else {
+                                            null
+                                        }
+                                        OnlineSourceBadge(
+                                            badge = sourceBadge,
+                                            compact = true,
+                                            videoAvailable = videoAvailable
+                                        )
+                                    }
                                 }
-                                OnlineSourceBadge(
-                                    badge = sourceBadge,
-                                    compact = true,
-                                    videoAvailable = videoAvailable
-                                )
                             }
                             Text(
-                                text = "${track.artist} • ${pipelineState.badge.label}",
-                                style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                                text = if (cp > 0.55f) track.artist else "${track.artist} • ${pipelineState.badge.label}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = subtitleSize,
+                                    lineHeight = subtitleLineHeight,
+                                    shadow = textShadow
+                                ),
                                 color = secondaryTextColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -574,15 +617,27 @@ fun LiquidGlassMiniPlayer(
                             tint = primaryTextColor
                         )
                     }
-                    IconButton(
-                        onClick = onNext,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.SkipNext,
-                            contentDescription = "Next track",
-                            tint = primaryTextColor
-                        )
+                    if (nextFraction > 0.02f) {
+                        IconButton(
+                            onClick = onNext,
+                            enabled = cp < 0.45f,
+                            modifier = Modifier
+                                .layout { measurable, constraints ->
+                                    val placeable = measurable.measure(constraints)
+                                    val scaledW = (placeable.width * nextFraction).toInt()
+                                    layout(scaledW, placeable.height) {
+                                        placeable.place(0, 0)
+                                    }
+                                }
+                                .graphicsLayer { alpha = nextFraction }
+                                .minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipNext,
+                                contentDescription = "Next track",
+                                tint = primaryTextColor
+                            )
+                        }
                     }
                 }
 
@@ -593,8 +648,8 @@ fun LiquidGlassMiniPlayer(
                     isLight = isLight,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp)
-                        .padding(bottom = 3.dp)
+                        .padding(horizontal = hairlinePadH)
+                        .padding(bottom = lerp(3.dp, 2.5.dp, cp))
                 )
             }
         }

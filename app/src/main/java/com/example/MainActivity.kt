@@ -26,6 +26,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -39,10 +42,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -96,11 +101,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -110,6 +119,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -125,6 +135,7 @@ import com.example.ui.components.FloatingMorphingArtworkOverlay
 import com.example.ui.components.FloatingNavTabItem
 import com.example.ui.components.FocusedTextBoundsRegistry
 import com.example.ui.components.LiquidGlassFloatingNavBar
+import com.example.ui.components.LiquidGlassSearchOrb
 import com.example.ui.components.LiquidGlassTopActions
 import com.example.ui.components.LocalFocusedTextBoundsRegistry
 import com.example.ui.components.LocalSharedTransitionScope
@@ -375,6 +386,7 @@ fun ArtSongRootApp(
     var currentTab by rememberSaveable { mutableStateOf(TopTab.HOME) }
     var lastMainTab by rememberSaveable { mutableStateOf(TopTab.HOME) }
     var partyReturnTab by rememberSaveable { mutableStateOf(TopTab.SETTINGS) }
+    var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
     val sheetController = rememberNowPlayingSheetController(
         initialExpanded = isNowPlayingOpen,
         onExpandedChanged = vm::setNowPlayingOpen
@@ -611,6 +623,7 @@ fun ArtSongRootApp(
     val selectMainTab: (TopTab) -> Unit = { target ->
         lastMainTab = target
         currentTab = target
+        isBottomBarCollapsed = false
         vm.closeBrowseDetail()
         activePlaylistDetail = null
     }
@@ -619,12 +632,14 @@ fun ArtSongRootApp(
             lastMainTab = currentTab
         }
         currentTab = TopTab.SETTINGS
+        isBottomBarCollapsed = false
         vm.closeBrowseDetail()
         activePlaylistDetail = null
     }
     val openPartyFrom: (TopTab) -> Unit = { origin ->
         partyReturnTab = origin
         currentTab = TopTab.PARTY
+        isBottomBarCollapsed = false
         vm.closeBrowseDetail()
         activePlaylistDetail = null
     }
@@ -860,14 +875,25 @@ fun ArtSongRootApp(
                             scaleY = scale
                         }
                 ) {
-                    val useSideRail = maxWidth >= 600.dp
+                    val containerMaxWidthDp = maxWidth
+                    val useSideRail = containerMaxWidthDp >= 600.dp
                     val isMainBrowseTab = currentTab == TopTab.HOME ||
                         currentTab == TopTab.LIBRARY ||
                         currentTab == TopTab.SEARCH
                     val hasBlockingDetailOpen = browseDetailState !is BrowseDetailUiState.Hidden ||
                         activePlaylistDetail != null
                     val showTopGlassActions = isMainBrowseTab && !hasBlockingDetailOpen
-                    val showFloatingNavBar = !useSideRail && isMainBrowseTab && !hasBlockingDetailOpen
+                    val showFloatingNavBar = !useSideRail && isMainBrowseTab
+                    val collapseTarget = if (showFloatingNavBar && isBottomBarCollapsed) 1f else 0f
+                    val collapseProgress by animateFloatAsState(
+                        targetValue = collapseTarget,
+                        animationSpec = if (prefs.reduceAnimation) {
+                            snap()
+                        } else {
+                            spring(dampingRatio = 0.86f, stiffness = 360f)
+                        },
+                        label = "bottom_chrome_collapse"
+                    )
                     val topActionsEndPadding = if (prefs.voiceButtonEnabled) 118.dp else 64.dp
                     val backdropLayer = rememberGraphicsLayer()
                     var backdropCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -910,7 +936,58 @@ fun ArtSongRootApp(
                         modifier = Modifier.fillMaxSize()
                     )
 
+                    val bottomChromeScrollConnection = remember(showFloatingNavBar, isNowPlayingVisible) {
+                        object : NestedScrollConnection {
+                            private var accumulatedDy = 0f
+                            private val collapseThresholdPx = 24f
+                            private val expandThresholdPx = 18f
+
+                            override fun onPostScroll(
+                                consumed: Offset,
+                                available: Offset,
+                                source: NestedScrollSource
+                            ): Offset {
+                                if (!showFloatingNavBar || isNowPlayingVisible) {
+                                    return Offset.Zero
+                                }
+                                if (source == NestedScrollSource.UserInput) {
+                                    // At top edge pulling downward -> always expand
+                                    if (available.y > 4f && consumed.y >= 0f) {
+                                        accumulatedDy = 0f
+                                        if (isBottomBarCollapsed) isBottomBarCollapsed = false
+                                        return Offset.Zero
+                                    }
+                                    val dy = consumed.y
+                                    if (dy != 0f) {
+                                        // Reset accumulator when scroll direction reverses
+                                        if ((dy < 0f && accumulatedDy > 0f) || (dy > 0f && accumulatedDy < 0f)) {
+                                            accumulatedDy = 0f
+                                        }
+                                        accumulatedDy += dy
+                                        if (accumulatedDy <= -collapseThresholdPx) {
+                                            if (!isBottomBarCollapsed) isBottomBarCollapsed = true
+                                            accumulatedDy = 0f
+                                        } else if (accumulatedDy >= expandThresholdPx) {
+                                            if (isBottomBarCollapsed) isBottomBarCollapsed = false
+                                            accumulatedDy = 0f
+                                        }
+                                    }
+                                }
+                                return Offset.Zero
+                            }
+                        }
+                    }
+                    val detailResetKey = when {
+                        browseDetailState is BrowseDetailUiState.Loaded ->
+                            "browse_${(browseDetailState as BrowseDetailUiState.Loaded).detail.title}"
+                        activePlaylistDetail != null -> "playlist_${activePlaylistDetail?.id}"
+                        else -> "main"
+                    }
+                    LaunchedEffect(showFloatingNavBar, detailResetKey) {
+                        isBottomBarCollapsed = false
+                    }
                     val snackbarBottomOffset = when {
+                        showFloatingNavBar && isBottomBarCollapsed -> 82.dp
                         showFloatingNavBar && playbackState.currentTrack != null -> 168.dp
                         showFloatingNavBar -> 96.dp
                         playbackState.currentTrack != null -> 92.dp
@@ -941,7 +1018,7 @@ fun ArtSongRootApp(
                                 .fillMaxSize()
                                 .padding(innerPadding)
                         ) {
-                            if (useSideRail && showTopGlassActions) {
+                            if (useSideRail && isMainBrowseTab) {
                                 val railTabs = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
                                     listOf(TopTab.LIBRARY)
                                 } else {
@@ -995,7 +1072,12 @@ fun ArtSongRootApp(
                                 }
                             }
 
-                                    Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxSize()
+                                            .nestedScroll(bottomChromeScrollConnection)
+                                    ) {
                                         when (currentTab) {
                                             TopTab.HOME -> HomeScreen(
                                                 homeState = homeFeedState,
@@ -1339,24 +1421,36 @@ fun ArtSongRootApp(
                         )
                     }
 
-                    // Single floating Liquid Glass mini-player pill rendered as a sibling above the recorded backdrop
+                    val showSearchOrb = showFloatingNavBar && prefs.appMode != com.example.data.model.AppMode.LOCAL_ONLY
+                    val orbSize = 56.dp
+                    val bottomRowPadH = 12.dp
+                    val bottomRowGap = 8.dp
+                    val bottomRowPadV = 10.dp
+                    val expandedNavHeightDp = with(density) {
+                        if (navBarHeightPx > 0) navBarHeightPx.toDp() else orbSize
+                    }
+
+                    // Single floating Liquid Glass mini-player pill rendered as a sibling above the recorded backdrop.
+                    // Smoothly glides down onto the bottom row between the collapsed active-tab orb and Search orb.
                     playbackState.currentTrack?.let { activeTrack ->
                         val miniKey = "mini_${activeTrack.id}"
-                        val navBarHeightDp = with(density) {
-                            if (navBarHeightPx > 0) navBarHeightPx.toDp() else 62.dp
-                        }
                         val miniModifier = when {
                             useSideRail -> Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(start = if (showTopGlassActions) 88.dp else 16.dp, end = 16.dp, bottom = 14.dp)
+                                .padding(start = if (isMainBrowseTab) 88.dp else 16.dp, end = 16.dp, bottom = 14.dp)
                                 .widthIn(max = 560.dp)
-                            showFloatingNavBar -> Modifier
-                                .align(Alignment.BottomCenter)
-                                .navigationBarsPadding()
-                                .padding(horizontal = 12.dp)
-                                .padding(bottom = navBarHeightDp + 20.dp)
-                                .widthIn(max = 560.dp)
+                            showFloatingNavBar -> {
+                                val startPad = lerp(bottomRowPadH, bottomRowPadH + orbSize + bottomRowGap, collapseProgress)
+                                val collapsedEndPad = if (showSearchOrb) bottomRowPadH + orbSize + bottomRowGap else bottomRowPadH
+                                val endPad = lerp(bottomRowPadH, collapsedEndPad, collapseProgress)
+                                val miniBottomPad = lerp(bottomRowPadV + expandedNavHeightDp + 10.dp, bottomRowPadV, collapseProgress)
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(start = startPad, end = endPad, bottom = miniBottomPad)
+                                    .widthIn(max = 560.dp)
+                            }
                             else -> Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
@@ -1394,16 +1488,22 @@ fun ArtSongRootApp(
                             backdropCoordsProvider = { backdropCoords },
                             reduceDynamicBlur = false,
                             reduceAnimation = prefs.reduceAnimation,
+                            compactProgress = if (showFloatingNavBar) collapseProgress else 0f,
                             modifier = miniModifier
                         )
                     }
 
-                    // Floating Liquid Glass bottom navigation pill (Home, Offline, Search)
+                    // Floating Liquid Glass bottom tab pill (Home, Offline) + separate Search orb
                     if (showFloatingNavBar) {
                         val bottomNavTabs = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
                             listOf(TopTab.LIBRARY)
                         } else {
-                            listOf(TopTab.HOME, TopTab.LIBRARY, TopTab.SEARCH)
+                            listOf(TopTab.HOME, TopTab.LIBRARY)
+                        }
+                        val pillSelectedTab = if (currentTab == TopTab.SEARCH) {
+                            lastMainTab.takeIf { it in bottomNavTabs } ?: bottomNavTabs.first()
+                        } else {
+                            currentTab
                         }
                         val navItems = bottomNavTabs.map { tab ->
                             FloatingNavTabItem(
@@ -1416,18 +1516,55 @@ fun ArtSongRootApp(
                                 onClick = { selectMainTab(tab) }
                             )
                         }
+                        val fallbackActiveItem = FloatingNavTabItem(
+                            id = pillSelectedTab.name,
+                            label = pillSelectedTab.label,
+                            selectedIcon = pillSelectedTab.selectedIcon,
+                            unselectedIcon = pillSelectedTab.unselectedIcon,
+                            isSelected = true,
+                            testTag = "nav_tab_${pillSelectedTab.name.lowercase()}",
+                            onClick = { selectMainTab(pillSelectedTab) }
+                        )
+                        val maxExpandedPillWidth = (containerMaxWidthDp - bottomRowPadH * 2 - if (showSearchOrb) orbSize + bottomRowGap else 0.dp)
+                            .coerceAtLeast(orbSize)
+                            .coerceAtMost(360.dp)
+                        val animatedPillWidth = lerp(maxExpandedPillWidth, orbSize, collapseProgress)
+
                         LiquidGlassFloatingNavBar(
                             items = navItems,
                             backdropLayer = if (shouldCaptureBackdrop) backdropLayer else null,
                             backdropCoordsProvider = { backdropCoords },
+                            collapseProgress = collapseProgress,
+                            activeFallbackItem = fallbackActiveItem,
+                            onCollapsedClick = {
+                                isBottomBarCollapsed = false
+                                if (currentTab == TopTab.SEARCH) {
+                                    selectMainTab(pillSelectedTab)
+                                }
+                            },
                             reduceAnimation = prefs.reduceAnimation,
                             modifier = Modifier
-                                .align(Alignment.BottomCenter)
+                                .align(Alignment.BottomStart)
                                 .navigationBarsPadding()
-                                .padding(horizontal = 16.dp, vertical = 10.dp)
-                                .widthIn(max = 420.dp)
+                                .padding(start = bottomRowPadH, bottom = bottomRowPadV)
+                                .width(animatedPillWidth)
                                 .onSizeChanged { navBarHeightPx = it.height }
                         )
+
+                        if (showSearchOrb) {
+                            LiquidGlassSearchOrb(
+                                label = TopTab.SEARCH.label,
+                                isSelected = currentTab == TopTab.SEARCH,
+                                onClick = { selectMainTab(TopTab.SEARCH) },
+                                backdropLayer = if (shouldCaptureBackdrop) backdropLayer else null,
+                                backdropCoordsProvider = { backdropCoords },
+                                reduceAnimation = prefs.reduceAnimation,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .navigationBarsPadding()
+                                    .padding(end = bottomRowPadH, bottom = bottomRowPadV)
+                            )
+                        }
                     }
                         }
 
@@ -1797,7 +1934,9 @@ private fun InlinePlaylistDetailView(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
-                contentPadding = PaddingValues(bottom = 148.dp)
+                contentPadding = PaddingValues(
+                    bottom = 180.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                )
             ) {
                 if (tracks.isEmpty()) {
                     item {

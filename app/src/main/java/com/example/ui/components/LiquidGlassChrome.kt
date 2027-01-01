@@ -22,7 +22,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -37,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -49,6 +52,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.GoogleAuthState
@@ -67,6 +71,7 @@ data class FloatingNavTabItem(
 
 /**
  * Floating Apple-style Liquid Glass bottom tab bar pill.
+ * Smoothly shrinks into a single circular active-tab orb when [collapseProgress] approaches `1f`.
  * Samples the live sibling [backdropLayer] so scrolling lists and artwork
  * visibly refract and soften behind the floating pill.
  */
@@ -75,10 +80,14 @@ fun LiquidGlassFloatingNavBar(
     items: List<FloatingNavTabItem>,
     backdropLayer: GraphicsLayer?,
     backdropCoordsProvider: (() -> LayoutCoordinates?)?,
+    collapseProgress: Float = 0f,
+    activeFallbackItem: FloatingNavTabItem? = null,
+    onCollapsedClick: (() -> Unit)? = null,
     reduceAnimation: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
+    val p = collapseProgress.coerceIn(0f, 1f)
     val palette = LocalThemePalette.current
     val isLight = palette.isLight
     val liquidGlassEnabled = LocalLiquidGlassEnabled.current
@@ -92,6 +101,14 @@ fun LiquidGlassFloatingNavBar(
         )
     }
 
+    val activeItem = remember(items, activeFallbackItem) {
+        items.firstOrNull { it.isSelected } ?: activeFallbackItem ?: items.first()
+    }
+    val rowPadH = lerp(6.dp, 0.dp, p)
+    val rowPadV = lerp(5.dp, 0.dp, p)
+    val expandedContentAlpha = (1f - p * 1.45f).coerceIn(0f, 1f)
+    val collapsedContentAlpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
+
     LiquidGlassCard(
         cornerRadius = 999.dp,
         backdropLayer = backdropLayer,
@@ -104,106 +121,255 @@ fun LiquidGlassFloatingNavBar(
         fallbackAlphaScale = 0.72f,
         reduceAnimation = reduceAnimation,
         modifier = modifier
-            .fillMaxWidth()
+            .height(56.dp)
             .testTag("floating_liquid_glass_nav_bar")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.fillMaxSize()
         ) {
-            items.forEach { item ->
-                val pillColorTarget = when {
-                    !item.isSelected -> Color.Transparent
-                    liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.68f)
-                    liquidGlassEnabled -> Color.White.copy(alpha = 0.16f)
-                    else -> MaterialTheme.colorScheme.secondaryContainer
-                }
-                val pillBorderTarget = when {
-                    !item.isSelected -> Color.Transparent
-                    liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.85f)
-                    liquidGlassEnabled -> Color.White.copy(alpha = 0.24f)
-                    else -> Color.Transparent
-                }
-                val contentColorTarget = when {
-                    item.isSelected && isLight -> Color(0xFF0E131D)
-                    item.isSelected -> Color.White
-                    isLight -> Color(0xFF2B3445).copy(alpha = 0.84f)
-                    else -> Color.White.copy(alpha = 0.74f)
-                }
-
-                val pillColor by animateColorAsState(
-                    targetValue = pillColorTarget,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
-                    label = "nav_pill_bg_${item.id}"
-                )
-                val pillBorderColor by animateColorAsState(
-                    targetValue = pillBorderTarget,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
-                    label = "nav_pill_border_${item.id}"
-                )
-                val fgColor by animateColorAsState(
-                    targetValue = contentColorTarget,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
-                    label = "nav_pill_fg_${item.id}"
-                )
-                val iconTint = if (item.isSelected && liquidGlassEnabled && isLight) {
-                    activeAccent
-                } else {
-                    fgColor
-                }
-                val interactionSource = remember { MutableInteractionSource() }
-
-                Box(
-                    contentAlignment = Alignment.Center,
+            if (expandedContentAlpha > 0.01f) {
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 52.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(pillColor, RoundedCornerShape(999.dp))
-                        .border(0.75.dp, pillBorderColor, RoundedCornerShape(999.dp))
-                        .semantics {
-                            selected = item.isSelected
-                            contentDescription = item.label
-                        }
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = ripple(bounded = true),
-                            role = Role.Tab,
-                            onClick = item.onClick
-                        )
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .testTag(item.testTag)
+                        .fillMaxSize()
+                        .padding(horizontal = rowPadH, vertical = rowPadV)
+                        .graphicsLayer { alpha = expandedContentAlpha },
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = if (item.isSelected) item.selectedIcon else item.unselectedIcon,
-                            contentDescription = null,
-                            tint = iconTint,
-                            modifier = Modifier.size(22.dp)
+                    items.forEach { item ->
+                        val pillColorTarget = when {
+                            !item.isSelected -> Color.Transparent
+                            liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.68f)
+                            liquidGlassEnabled -> Color.White.copy(alpha = 0.16f)
+                            else -> MaterialTheme.colorScheme.secondaryContainer
+                        }
+                        val pillBorderTarget = when {
+                            !item.isSelected -> Color.Transparent
+                            liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.85f)
+                            liquidGlassEnabled -> Color.White.copy(alpha = 0.24f)
+                            else -> Color.Transparent
+                        }
+                        val contentColorTarget = when {
+                            item.isSelected && isLight -> Color(0xFF0E131D)
+                            item.isSelected -> Color.White
+                            isLight -> Color(0xFF2B3445).copy(alpha = 0.84f)
+                            else -> Color.White.copy(alpha = 0.74f)
+                        }
+
+                        val pillColor by animateColorAsState(
+                            targetValue = pillColorTarget,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+                            label = "nav_pill_bg_${item.id}"
                         )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = item.label,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 11.sp,
-                                lineHeight = 13.sp,
-                                fontWeight = if (item.isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                shadow = if (liquidGlassEnabled) textShadow else null
-                            ),
-                            color = fgColor,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
+                        val pillBorderColor by animateColorAsState(
+                            targetValue = pillBorderTarget,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+                            label = "nav_pill_border_${item.id}"
                         )
+                        val fgColor by animateColorAsState(
+                            targetValue = contentColorTarget,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+                            label = "nav_pill_fg_${item.id}"
+                        )
+                        val iconTint = if (item.isSelected && liquidGlassEnabled && isLight) {
+                            activeAccent
+                        } else {
+                            fgColor
+                        }
+                        val interactionSource = remember { MutableInteractionSource() }
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(pillColor, RoundedCornerShape(999.dp))
+                                .border(0.75.dp, pillBorderColor, RoundedCornerShape(999.dp))
+                                .semantics {
+                                    selected = item.isSelected
+                                    contentDescription = item.label
+                                }
+                                .clickable(
+                                    enabled = p < 0.5f,
+                                    interactionSource = interactionSource,
+                                    indication = ripple(bounded = true),
+                                    role = Role.Tab,
+                                    onClick = item.onClick
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag(item.testTag)
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (item.isSelected) item.selectedIcon else item.unselectedIcon,
+                                    contentDescription = null,
+                                    tint = iconTint,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(Modifier.height(1.dp))
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        lineHeight = 13.sp,
+                                        fontWeight = if (item.isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        shadow = if (liquidGlassEnabled) textShadow else null
+                                    ),
+                                    color = fgColor,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
+
+            if (collapsedContentAlpha > 0.01f) {
+                val activeFg = when {
+                    liquidGlassEnabled && isLight -> activeAccent
+                    isLight -> Color(0xFF0E131D)
+                    else -> Color.White
+                }
+                val activeOrbBg = when {
+                    !activeItem.isSelected -> Color.Transparent
+                    liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.45f)
+                    liquidGlassEnabled -> Color.White.copy(alpha = 0.14f)
+                    else -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f)
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = collapsedContentAlpha }
+                        .clip(CircleShape)
+                        .background(activeOrbBg, CircleShape)
+                        .semantics {
+                            selected = activeItem.isSelected
+                            contentDescription = activeItem.label
+                        }
+                        .clickable(
+                            enabled = p >= 0.5f,
+                            role = Role.Tab,
+                            onClick = { (onCollapsedClick ?: activeItem.onClick).invoke() }
+                        )
+                        .testTag("nav_collapsed_active_tab")
+                ) {
+                    Icon(
+                        imageVector = if (activeItem.isSelected) activeItem.selectedIcon else activeItem.unselectedIcon,
+                        contentDescription = activeItem.label,
+                        tint = activeFg,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Separate floating circular Liquid Glass Search button positioned to the right
+ * of the bottom navigation pill (or right of the compact mini player when collapsed).
+ */
+@Composable
+fun LiquidGlassSearchOrb(
+    label: String,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    backdropLayer: GraphicsLayer?,
+    backdropCoordsProvider: (() -> LayoutCoordinates?)?,
+    reduceAnimation: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalThemePalette.current
+    val isLight = palette.isLight
+    val liquidGlassEnabled = LocalLiquidGlassEnabled.current
+    val activeAccent = MaterialTheme.colorScheme.primary
+
+    val orbBgTarget = when {
+        !isSelected -> Color.Transparent
+        liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.62f)
+        liquidGlassEnabled -> Color.White.copy(alpha = 0.18f)
+        else -> MaterialTheme.colorScheme.secondaryContainer
+    }
+    val orbBorderTarget = when {
+        !isSelected -> Color.Transparent
+        liquidGlassEnabled && isLight -> Color.White.copy(alpha = 0.88f)
+        liquidGlassEnabled -> Color.White.copy(alpha = 0.28f)
+        else -> Color.Transparent
+    }
+    val iconColorTarget = when {
+        isSelected && liquidGlassEnabled && isLight -> activeAccent
+        isSelected && isLight -> Color(0xFF0E131D)
+        isSelected -> Color.White
+        isLight -> Color(0xFF0E131D).copy(alpha = 0.88f)
+        else -> Color.White.copy(alpha = 0.90f)
+    }
+
+    val orbBg by animateColorAsState(
+        targetValue = orbBgTarget,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+        label = "search_orb_bg"
+    )
+    val orbBorder by animateColorAsState(
+        targetValue = orbBorderTarget,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+        label = "search_orb_border"
+    )
+    val iconColor by animateColorAsState(
+        targetValue = iconColorTarget,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = if (reduceAnimation) 10000f else 520f),
+        label = "search_orb_fg"
+    )
+
+    LiquidGlassCard(
+        cornerRadius = 999.dp,
+        backdropLayer = backdropLayer,
+        backdropCoordsProvider = backdropCoordsProvider,
+        blurRadiusDp = 3.0.dp,
+        fallbackBlurRadiusDp = 4.5.dp,
+        waveAmpDp = 1.65.dp,
+        bleedDp = 24.dp,
+        accentTint = if (isSelected) activeAccent else null,
+        shadowElevation = 20.dp,
+        fallbackAlphaScale = 0.72f,
+        reduceAnimation = reduceAnimation,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .size(56.dp)
+            .testTag("floating_liquid_glass_search_orb")
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp)
+                .clip(CircleShape)
+                .background(orbBg, CircleShape)
+                .border(0.75.dp, orbBorder, CircleShape)
+                .semantics {
+                    selected = isSelected
+                    contentDescription = label
+                }
+                .clickable(
+                    role = Role.Tab,
+                    onClickLabel = label,
+                    onClick = onClick
+                )
+                .testTag("nav_tab_search")
+        ) {
+            Icon(
+                imageVector = if (isSelected) Icons.Filled.Search else Icons.Outlined.Search,
+                contentDescription = label,
+                tint = iconColor,
+                modifier = Modifier.size(24.dp)
+            )
         }
     }
 }

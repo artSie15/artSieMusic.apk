@@ -660,17 +660,23 @@ class PlaybackManager(
                 // without blacklisting a healthy URL or evicting cached bytes from SimpleCache.
                 if (!isUnresolvedRemote &&
                     current != null &&
-                    attemptsUsed < 2 &&
+                    attemptsUsed < 4 &&
                     isTransientNetworkPlaybackError(error)
                 ) {
                     retryCountByTrackId[current.id] = attemptsUsed + 1
-                    val backoffMs = if (attemptsUsed == 0) 150L else 550L
+                    val backoffMs = when (attemptsUsed) {
+                        0 -> 200L
+                        1 -> 600L
+                        2 -> 1_400L
+                        else -> 2_800L
+                    }
                     logger.log("Playback", "Transient network drop at ${resumePositionMs}ms; resuming in ${backoffMs}ms")
                     scope.launch {
                         delay(backoffMs)
                         if (player.currentMediaItemIndex == idx &&
                             _uiState.value.queue.getOrNull(idx)?.id == current.id &&
-                            !player.isPlaying
+                            !player.isPlaying &&
+                            player.playWhenReady
                         ) {
                             player.seekTo(idx, resumePositionMs)
                             player.prepare()
@@ -693,7 +699,7 @@ class PlaybackManager(
                         requiresGoogleSignIn = false
                     )
                     scope.launch {
-                        if (player.currentMediaItemIndex != idx || player.isPlaying) {
+                        if (player.currentMediaItemIndex != idx || player.isPlaying || !player.playWhenReady) {
                             return@launch
                         }
                         val isFatalHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
@@ -701,7 +707,7 @@ class PlaybackManager(
                             error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ||
                             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
                             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
-                        if (!isUnresolvedRemote && (attemptsUsed >= 1 || isFatalHttp)) {
+                        if (!isUnresolvedRemote && (isFatalHttp || attemptsUsed >= 2)) {
                             onStreamPlaybackError?.invoke(current)
                         }
                         isResolvingActiveTrack = true
@@ -715,7 +721,7 @@ class PlaybackManager(
                         val refreshed = result.getOrNull()
                         val urlChangedOrRetriable = refreshed != null && (
                             refreshed.uri != current.uri ||
-                                attemptsUsed <= 1 ||
+                                attemptsUsed <= 2 ||
                                 isUnresolvedRemote
                             )
                         if (refreshed != null &&
@@ -724,7 +730,8 @@ class PlaybackManager(
                         ) {
                             if (idx in 0 until player.mediaItemCount &&
                                 player.currentMediaItemIndex == idx &&
-                                !player.isPlaying
+                                !player.isPlaying &&
+                                player.playWhenReady
                             ) {
                                 updateQueueTrackAt(idx, refreshed)
                                 player.replaceMediaItem(idx, toMediaItem(refreshed))
@@ -788,7 +795,7 @@ class PlaybackManager(
             val startPos = player.currentPosition.coerceAtLeast(0L)
             var lastBuffered = player.bufferedPosition.coerceAtLeast(0L)
             var progressExtensions = 0
-            val waitMs = if (startPos < 1_000L) 5_000L else 6_500L
+            val waitMs = if (startPos < 1_000L) 10_000L else 15_000L
 
             while (true) {
                 delay(waitMs)
@@ -805,26 +812,26 @@ class PlaybackManager(
                     return@launch
                 }
                 val curBuffered = player.bufferedPosition.coerceAtLeast(0L)
-                if (curBuffered > lastBuffered + 600L && progressExtensions < 2) {
+                if (curBuffered > lastBuffered + 600L && progressExtensions < 4) {
                     lastBuffered = curBuffered
                     progressExtensions++
                     continue
                 }
-                if (stallRecoveryCount == 0 && !latest.isUnresolvedRemoteUri) {
-                    stallRecoveryCount = 1
-                    logger.log("Playback", "Buffering stall detected at ${curPos}ms; reopening stream")
+                if (stallRecoveryCount < 2 && !latest.isUnresolvedRemoteUri) {
+                    stallRecoveryCount++
+                    logger.log("Playback", "Buffering stall detected at ${curPos}ms; reopening stream (attempt $stallRecoveryCount)")
                     player.seekTo(idx, curPos)
                     player.prepare()
                     player.play()
                     return@launch
                 }
-                if (stallRecoveryCount <= 1 &&
+                if (stallRecoveryCount <= 2 &&
                     _uiState.value.isVideoModeActive &&
                     !latest.hasDirectVideoContainer &&
                     !_uiState.value.activeVideoUri.isNullOrBlank() &&
                     (streamingVideoByHeightResolver != null || streamingVideoResolver != null)
                 ) {
-                    stallRecoveryCount = 2
+                    stallRecoveryCount = 3
                     val stalledVideoUri = _uiState.value.activeVideoUri!!
                     logger.log("Playback", "Persistent video stall at ${curPos}ms; refreshing video stream")
                     onVideoStreamPlaybackError?.invoke(latest, stalledVideoUri)
@@ -839,13 +846,14 @@ class PlaybackManager(
                     )
                     return@launch
                 }
-                if (stallRecoveryCount <= 1 &&
+                if (stallRecoveryCount <= 2 &&
                     (latest.id.startsWith("ytm_") || latest.isOpenMusicTrack) &&
                     (streamingResultResolver != null || streamingUriResolver != null)
                 ) {
-                    stallRecoveryCount = 2
-                    logger.log("Playback", "Persistent stall at ${curPos}ms; refreshing stream URL")
-                    onStreamPlaybackError?.invoke(latest)
+                    stallRecoveryCount = 3
+                    // Refresh signed stream URL WITHOUT blacklisting the active client or evicting
+                    // already-buffered bytes, so a transient stall never forces a fallback swap.
+                    logger.log("Playback", "Persistent stall at ${curPos}ms; refreshing stream URL without blacklisting")
                     isResolvingActiveTrack = true
                     refreshPlaybackBusyState()
                     val refreshed = try {
@@ -858,7 +866,8 @@ class PlaybackManager(
                         !refreshed.isUnresolvedRemoteUri &&
                         player.currentMediaItemIndex == idx &&
                         _uiState.value.queue.getOrNull(idx)?.id == trackId &&
-                        !player.isPlaying
+                        !player.isPlaying &&
+                        player.playWhenReady
                     ) {
                         updateQueueTrackAt(idx, refreshed)
                         if (idx in 0 until player.mediaItemCount) {

@@ -987,6 +987,7 @@ fun MiniPlayerBar(
     backdropCoordsProvider: (() -> LayoutCoordinates?)? = null,
     reduceDynamicBlur: Boolean = false,
     reduceAnimation: Boolean = false,
+    compactProgress: Float = 0f,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassMiniPlayer(
@@ -1014,6 +1015,7 @@ fun MiniPlayerBar(
         backdropCoordsProvider = backdropCoordsProvider,
         reduceDynamicBlur = reduceDynamicBlur,
         reduceAnimation = reduceAnimation,
+        compactProgress = compactProgress,
         modifier = modifier
     )
 }

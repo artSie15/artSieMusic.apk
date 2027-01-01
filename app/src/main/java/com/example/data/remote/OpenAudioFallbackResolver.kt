@@ -426,9 +426,61 @@ class OpenAudioFallbackResolver(
             "cover", "karaoke", "instrumental", "remake", "tribute",
             "8d", "slowed", "reverb", "sped up", "nightcore", "remix",
             "bootleg", "mashup", "techno", "hardstyle", "frenchcore",
-            "phonk", "acapella", "ringtone", "lofi", "lo-fi", "piano",
-            "1 hour", "1hr", "loop", "flip"
+            "phonk", "acapella", "a capella", "ringtone", "lofi", "lo-fi",
+            "piano", "1 hour", "1hr", "loop", "flip", "bass boosted",
+            "parody", "music box", "8bit", "chiptune", "lullaby",
+            "minus one", "minusone", "minus 1", "no vocal", "no vocals",
+            "no voice", "without vocal", "without vocals", "off vocal",
+            "off vocals", "vocal removed", "vocals removed", "vocals off",
+            "backing track", "sing along", "singalong", "accompaniment",
+            "playalong", "play along", "no lead"
         )
+
+        // Evaluated on lowercased RAW text BEFORE stripping punctuation so "-1" isn't lost as " 1 ".
+        private val MINUS_ONE_REGEX = Regex("""(?:^|[\s(\[{|/:,;])-\s*1(?:$|[\s)\]}|/:,;.!])""")
+        private val INST_TAG_REGEX = Regex("""(?:^|[\s(\[{|/:,;])inst\.?(?:$|[\s)\]}|/:,;.!])""")
+        private val UNWANTED_RAW_VARIANT_REGEX = Regex(
+            """(?:^|[\s(\[{\-–—|/:,;])(?:minus[\s\-_]*one|minus[\s\-_]*1|no[\s\-_]*vocals?|no[\s\-_]*voice|without[\s\-_]*vocals?|off[\s\-_]*vocals?|vocals?[\s\-_]*removed|vocals?[\s\-_]*off|backing[\s\-_]*track|sing[\s\-_]*along|play[\s\-_]*along|accompaniment|karaoke|instrumental|no[\s\-_]*lead|a[\s\-_]*cap+ella|8[\s\-_]*bit)(?:$|[\s)\]}\-–—|/:,;.!])"""
+        )
+
+        internal fun isUnwantedVariantCandidate(
+            targetTitle: String,
+            candidateTitle: String,
+            candidateArtist: String
+        ): Boolean {
+            val rawTarget = targetTitle.lowercase()
+            val rawCand = "$candidateTitle $candidateArtist".lowercase()
+
+            if (MINUS_ONE_REGEX.containsMatchIn(rawCand) && !MINUS_ONE_REGEX.containsMatchIn(rawTarget)) {
+                return true
+            }
+            if (INST_TAG_REGEX.containsMatchIn(rawCand) && !INST_TAG_REGEX.containsMatchIn(rawTarget)) {
+                return true
+            }
+            val rawMatchesTarget = UNWANTED_RAW_VARIANT_REGEX.findAll(rawTarget).map { it.value.trim { c -> !c.isLetterOrDigit() } }.toSet()
+            for (match in UNWANTED_RAW_VARIANT_REGEX.findAll(rawCand)) {
+                val token = match.value.trim { c -> !c.isLetterOrDigit() }
+                if (token !in rawMatchesTarget) return true
+            }
+
+            val lowerTarget = normalizeForMatch(targetTitle)
+            val lowerCand = normalizeForMatch("$candidateTitle $candidateArtist")
+            for (word in UNWANTED_VARIANT_WORDS) {
+                val normWord = normalizeForMatch(word)
+                if (normWord.isNotBlank() &&
+                    containsWholePhrase(lowerCand, normWord) &&
+                    !containsWholePhrase(lowerTarget, normWord)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun containsWholePhrase(haystack: String, needle: String): Boolean {
+            if (haystack.isBlank() || needle.isBlank()) return false
+            return " $haystack ".contains(" $needle ")
+        }
 
         private val ARTIST_STOP_WORDS = setOf("the", "and", "feat", "ft", "official", "vevo", "topic")
 
@@ -473,7 +525,7 @@ class OpenAudioFallbackResolver(
                     candidateTitle = candTitle,
                     candidateArtist = candUploader,
                     candidateDurationMs = durationMs,
-                    requireStrictArtist = false
+                    requireStrictArtist = true
                 )
                 if (score >= MIN_ACCEPTABLE_SCORE) {
                     scored.add(
@@ -604,6 +656,12 @@ class OpenAudioFallbackResolver(
             candidateDurationMs: Long,
             requireStrictArtist: Boolean
         ): Int {
+            // Hard-reject karaoke / -1 / minus-one / no-vocal / instrumental / cover variants
+            // unless the requested track itself asks for that variant.
+            if (isUnwantedVariantCandidate(targetTitle, candidateTitle, candidateArtist)) {
+                return 0
+            }
+
             val cleanTargetTitle = stripNoiseFromTitle(targetTitle)
             val titleTokens = tokenize(cleanTargetTitle)
             if (titleTokens.isEmpty()) return 0
@@ -626,6 +684,12 @@ class OpenAudioFallbackResolver(
                 return 0
             }
 
+            if (targetDurationMs > 0 && candidateDurationMs > 0) {
+                val diff = abs(candidateDurationMs - targetDurationMs)
+                val maxAllowedDiff = maxOf(45_000L, (targetDurationMs * 0.35).toLong())
+                if (diff > maxAllowedDiff) return 0
+            }
+
             var score = (titleRatio * 100f).toInt()
             if (matchedTitleCount == titleTokens.size && titleTokens.all { it in candTitleTokens }) {
                 score += 20
@@ -637,25 +701,14 @@ class OpenAudioFallbackResolver(
                 return 0
             }
 
-            val lowerTarget = normalizeForMatch(targetTitle)
-            val lowerCand = normalizeForMatch("$candidateTitle $candidateArtist")
-            var hasUnwantedVariant = false
-            for (word in UNWANTED_VARIANT_WORDS) {
-                if (lowerCand.contains(word) && !lowerTarget.contains(word)) {
-                    hasUnwantedVariant = true
-                    break
-                }
-            }
-            score += if (hasUnwantedVariant) -45 else 45
+            score += 45
 
             if (targetDurationMs > 0 && candidateDurationMs > 0) {
                 val diff = abs(candidateDurationMs - targetDurationMs)
                 score += when {
                     diff <= 15_000L -> 40
                     diff <= 35_000L -> 25
-                    diff <= 65_000L -> 10
-                    candidateDurationMs > targetDurationMs * 2.1 -> -45
-                    else -> -10
+                    else -> 10
                 }
             } else if (candidateDurationMs > 0) {
                 score += when {

@@ -1183,10 +1183,21 @@ private fun HomeShelfSection(
 ) {
     val rowState = rememberLazyListState()
     val isOpenMusicShelf = shelf.id.startsWith("open_")
-    LaunchedEffect(shelf.id, shelf.items, rowState) {
+    val isSongMixShelf = remember(shelf.id, shelf.title) {
+        shelf.id == com.example.data.remote.OpenMusicFeedHelper.SONG_MIX_SHELF_ID ||
+            shelf.title.contains("song mix", ignoreCase = true)
+    }
+    val songMixColumns = remember(shelf.items, isSongMixShelf) {
+        if (isSongMixShelf) shelf.items.chunked(4) else emptyList()
+    }
+    LaunchedEffect(shelf.id, shelf.items, isSongMixShelf, songMixColumns, rowState) {
         snapshotFlow {
-            rowState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
-                shelf.items.getOrNull(info.index)
+            rowState.layoutInfo.visibleItemsInfo.flatMap { info ->
+                if (isSongMixShelf) {
+                    songMixColumns.getOrNull(info.index).orEmpty()
+                } else {
+                    listOfNotNull(shelf.items.getOrNull(info.index))
+                }
             }
         }
             .distinctUntilChanged()
@@ -1196,7 +1207,7 @@ private fun HomeShelfSection(
                 }
             }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(if (isSongMixShelf) 12.dp else 10.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1226,7 +1237,11 @@ private fun HomeShelfSection(
                 ) {
                     Text(
                         text = shelf.title,
-                        style = MaterialTheme.typography.titleLarge,
+                        style = if (isSongMixShelf) {
+                            MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        } else {
+                            MaterialTheme.typography.titleLarge
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
@@ -1271,31 +1286,220 @@ private fun HomeShelfSection(
             }
         }
 
-        LazyRow(
-            state = rowState,
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            items(
-                items = shelf.items,
-                key = { item -> "${shelf.id}_${item.id}" },
-                contentType = { "home_shelf_item" }
-            ) { item ->
-                val isSong = item.itemType == ShelfItemType.SONG || !item.videoId.isNullOrBlank()
-                val isPlayingThis = !item.videoId.isNullOrBlank() && currentTrackId == item.trackId
-                HomeShelfCard(
+        if (isSongMixShelf && songMixColumns.isNotEmpty()) {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val columnWidth = (maxWidth * 0.84f)
+                    .coerceAtMost(420.dp)
+                    .coerceAtLeast(if (maxWidth < 260.dp) (maxWidth - 32.dp).coerceAtLeast(160.dp) else 240.dp)
+                LazyRow(
+                    state = rowState,
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(
+                        items = songMixColumns,
+                        key = { column -> "${shelf.id}_col_${column.firstOrNull()?.id ?: ""}" },
+                        contentType = { "home_song_mix_column" }
+                    ) { column ->
+                        Column(
+                            modifier = Modifier.width(columnWidth),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            column.forEach { item ->
+                                val isSong = item.itemType == ShelfItemType.SONG || !item.videoId.isNullOrBlank()
+                                val isPlayingThis = !item.videoId.isNullOrBlank() && currentTrackId == item.trackId
+                                SongMixTrackRow(
+                                    item = item,
+                                    isCurrent = isPlayingThis,
+                                    downloadStatus = if (isSong) downloadStatusByTrackId[item.trackId] else null,
+                                    onClick = { onItemClick(item) },
+                                    onPlayNext = { onPlayNext(item) },
+                                    onAddToQueue = { onAddToQueue(item) },
+                                    onToggleLike = { onToggleLike(item) },
+                                    onDownload = { onDownload(item) },
+                                    onGoToAlbum = { onGoToAlbum(item) },
+                                    onGoToArtist = { onGoToArtist(item) },
+                                    onShare = { onShare(item) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyRow(
+                state = rowState,
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(
+                    items = shelf.items,
+                    key = { item -> "${shelf.id}_${item.id}" },
+                    contentType = { "home_shelf_item" }
+                ) { item ->
+                    val isSong = item.itemType == ShelfItemType.SONG || !item.videoId.isNullOrBlank()
+                    val isPlayingThis = !item.videoId.isNullOrBlank() && currentTrackId == item.trackId
+                    HomeShelfCard(
+                        item = item,
+                        isHero = shelf.isHeroStyle,
+                        isCurrent = isPlayingThis,
+                        downloadStatus = if (isSong) downloadStatusByTrackId[item.trackId] else null,
+                        onClick = { onItemClick(item) },
+                        onPlayNext = { onPlayNext(item) },
+                        onAddToQueue = { onAddToQueue(item) },
+                        onToggleLike = { onToggleLike(item) },
+                        onDownload = { onDownload(item) },
+                        onGoToAlbum = { onGoToAlbum(item) },
+                        onGoToArtist = { onGoToArtist(item) },
+                        onShare = { onShare(item) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SongMixTrackRow(
+    item: HomeShelfItem,
+    isCurrent: Boolean,
+    downloadStatus: DownloadStatus? = null,
+    onClick: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToQueue: () -> Unit,
+    onToggleLike: () -> Unit,
+    onDownload: () -> Unit,
+    onGoToAlbum: () -> Unit,
+    onGoToArtist: () -> Unit,
+    onShare: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val isSong = item.itemType == ShelfItemType.SONG || !item.videoId.isNullOrBlank()
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                else Color.Transparent
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = { if (isSong) menuExpanded = true }
+            )
+            .padding(vertical = 2.dp)
+            .testTag("home_item_${item.id}")
+    ) {
+        Box(modifier = Modifier.size(54.dp)) {
+            ArtworkImage(
+                artworkUri = item.thumbnailUrl,
+                contentDescription = item.title,
+                fallbackIndex = item.title.hashCode(),
+                targetSizePx = 168,
+                enableCrossfade = false,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(8.dp))
+            )
+            if (isCurrent) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Now playing",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            if (isSong && (downloadStatus == DownloadStatus.COMPLETED ||
+                    downloadStatus == DownloadStatus.DOWNLOADING ||
+                    downloadStatus == DownloadStatus.QUEUED)
+            ) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(3.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (downloadStatus == DownloadStatus.COMPLETED) {
+                            Icon(
+                                imageVector = Icons.Filled.DownloadDone,
+                                contentDescription = stringResource(R.string.cd_downloaded_track, item.title),
+                                tint = Color.White,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                strokeWidth = 1.5.dp,
+                                color = Color.White,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (isSong) item.primaryArtistName else item.subtitle.ifBlank { item.primaryArtistName },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (isSong) {
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("home_item_menu_${item.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "More options for ${item.title}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                SongActionDropdownMenu(
+                    expanded = menuExpanded,
                     item = item,
-                    isHero = shelf.isHeroStyle,
-                    isCurrent = isPlayingThis,
-                    downloadStatus = if (isSong) downloadStatusByTrackId[item.trackId] else null,
-                    onClick = { onItemClick(item) },
-                    onPlayNext = { onPlayNext(item) },
-                    onAddToQueue = { onAddToQueue(item) },
-                    onToggleLike = { onToggleLike(item) },
-                    onDownload = { onDownload(item) },
-                    onGoToAlbum = { onGoToAlbum(item) },
-                    onGoToArtist = { onGoToArtist(item) },
-                    onShare = { onShare(item) }
+                    downloadStatus = downloadStatus,
+                    onDismiss = { menuExpanded = false },
+                    onPlayNext = onPlayNext,
+                    onAddToQueue = onAddToQueue,
+                    onToggleLike = onToggleLike,
+                    onDownload = onDownload,
+                    onGoToAlbum = onGoToAlbum,
+                    onGoToArtist = onGoToArtist,
+                    onShare = onShare
                 )
             }
         }
