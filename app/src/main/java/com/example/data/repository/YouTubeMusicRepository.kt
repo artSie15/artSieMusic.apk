@@ -1200,7 +1200,9 @@ class YouTubeMusicRepository(
 
     fun cacheSelectedVideoQuality(track: Track, option: VideoQualityOption) {
         val vid = extractVideoId(track) ?: return
-        VideoCompanionAudioRegistry.register(option.streamUrl, option.companionAudioUrl, vid)
+        val existingResolvedVideoId = videoStreamCache[vid]?.resolvedVideoId?.takeIf { it.isNotBlank() }
+        val effectiveVid = existingResolvedVideoId ?: vid
+        VideoCompanionAudioRegistry.register(option.streamUrl, option.companionAudioUrl, effectiveVid)
         videoStreamCache[vid] = ResolvedAudioStream(
             url = option.streamUrl,
             codec = option.codec,
@@ -1211,7 +1213,8 @@ class YouTubeMusicRepository(
             mimeType = option.mimeType,
             companionAudioUrl = option.companionAudioUrl,
             heightPx = option.heightPx,
-            qualityLabel = option.label
+            qualityLabel = option.label,
+            resolvedVideoId = existingResolvedVideoId
         )
         persistVideoCache()
     }

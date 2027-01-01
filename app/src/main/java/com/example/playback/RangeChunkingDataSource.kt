@@ -10,6 +10,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import com.example.data.remote.InnerTubeClient
+import com.example.data.remote.StreamRequestHeadersRegistry
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
@@ -239,7 +240,7 @@ class RangeChunkingDataSource(
         }
 
         if (chunkIndex == 0 && currentPosition == initialPosition) {
-            if (contentRange == null) {
+            if (contentRange == null && !isQueryRangeRequest(spec.uri)) {
                 // Server returned 200 OK instead of 206 Partial Content; reopen without length cap so audio isn't truncated.
                 closeUpstreamQuietly()
                 chunkingActive = false
@@ -294,6 +295,11 @@ class RangeChunkingDataSource(
         const val DEFAULT_INITIAL_CHUNK_BYTES = 512L * 1024L
         const val DEFAULT_CHUNK_BYTES = 1024L * 1024L
         const val DEFAULT_MAX_CHUNK_RETRIES = 2
+
+        internal fun isQueryRangeRequest(uri: Uri): Boolean {
+            if (uri.getQueryParameter("range") != null) return true
+            return StreamRequestHeadersRegistry.lookup(uri.toString())?.preferQueryRange == true
+        }
 
         internal fun shouldChunkUri(uri: Uri): Boolean {
             val scheme = uri.scheme?.lowercase() ?: return false

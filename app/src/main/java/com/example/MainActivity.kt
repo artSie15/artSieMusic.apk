@@ -38,13 +38,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -52,27 +55,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
-import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarDefaults
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
@@ -125,7 +122,10 @@ import com.example.data.model.Track
 import com.example.ui.components.ArtworkCutShape
 import com.example.ui.components.ArtworkVisualSlot
 import com.example.ui.components.FloatingMorphingArtworkOverlay
+import com.example.ui.components.FloatingNavTabItem
 import com.example.ui.components.FocusedTextBoundsRegistry
+import com.example.ui.components.LiquidGlassFloatingNavBar
+import com.example.ui.components.LiquidGlassTopActions
 import com.example.ui.components.LocalFocusedTextBoundsRegistry
 import com.example.ui.components.LocalSharedTransitionScope
 import com.example.ui.components.LocalTrackVideoAvailability
@@ -172,7 +172,7 @@ enum class TopTab(
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 ) {
-    HOME("Online", Icons.Filled.Public, Icons.Outlined.Public),
+    HOME("Home", Icons.Filled.Home, Icons.Outlined.Home),
     LIBRARY("Offline", Icons.Filled.LibraryMusic, Icons.Outlined.LibraryMusic),
     SEARCH("Search", Icons.Filled.Search, Icons.Outlined.Search),
     PARTY("Party", Icons.Filled.Groups, Icons.Outlined.Groups),
@@ -373,6 +373,8 @@ fun ArtSongRootApp(
     }
 
     var currentTab by rememberSaveable { mutableStateOf(TopTab.HOME) }
+    var lastMainTab by rememberSaveable { mutableStateOf(TopTab.HOME) }
+    var partyReturnTab by rememberSaveable { mutableStateOf(TopTab.SETTINGS) }
     val sheetController = rememberNowPlayingSheetController(
         initialExpanded = isNowPlayingOpen,
         onExpandedChanged = vm::setNowPlayingOpen
@@ -392,12 +394,15 @@ fun ArtSongRootApp(
     val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(prefs.appMode) {
-        if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY &&
-            (currentTab == TopTab.HOME || currentTab == TopTab.SEARCH)
-        ) {
-            vm.closeBrowseDetail()
-            vm.clearHomeSearch()
-            currentTab = TopTab.LIBRARY
+        if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
+            if (lastMainTab == TopTab.HOME || lastMainTab == TopTab.SEARCH) {
+                lastMainTab = TopTab.LIBRARY
+            }
+            if (currentTab == TopTab.HOME || currentTab == TopTab.SEARCH) {
+                vm.closeBrowseDetail()
+                vm.clearHomeSearch()
+                currentTab = TopTab.LIBRARY
+            }
         }
     }
 
@@ -411,6 +416,7 @@ fun ArtSongRootApp(
             showAudioOutputSheet = false
             showPipelineInspector = false
             vm.dismissDownloadOptions()
+            lastMainTab = TopTab.LIBRARY
             currentTab = TopTab.LIBRARY
             requestedLibraryTab = LibraryTab.DOWNLOADS
             requestedLibraryTabToken += 1
@@ -602,19 +608,41 @@ fun ArtSongRootApp(
     val isExpandedPastMidpoint by remember {
         derivedStateOf { isNowPlayingVisible && sheetController.expandProgress > 0.35f }
     }
-    val openSearchAndCollapse: () -> Unit = {
-        currentTab = TopTab.SEARCH
+    val selectMainTab: (TopTab) -> Unit = { target ->
+        lastMainTab = target
+        currentTab = target
         vm.closeBrowseDetail()
         activePlaylistDetail = null
+    }
+    val openSettingsFromCurrent: () -> Unit = {
+        if (currentTab == TopTab.HOME || currentTab == TopTab.LIBRARY || currentTab == TopTab.SEARCH) {
+            lastMainTab = currentTab
+        }
+        currentTab = TopTab.SETTINGS
+        vm.closeBrowseDetail()
+        activePlaylistDetail = null
+    }
+    val openPartyFrom: (TopTab) -> Unit = { origin ->
+        partyReturnTab = origin
+        currentTab = TopTab.PARTY
+        vm.closeBrowseDetail()
+        activePlaylistDetail = null
+    }
+    val openSearchAndCollapse: () -> Unit = {
+        selectMainTab(TopTab.SEARCH)
         if (sheetController.isSheetVisible) {
             sheetController.close(prefs.reduceAnimation)
         }
     }
     val navigateTabAndCollapse: (String) -> Unit = { tabKey ->
         TopTab.entries.firstOrNull { it.name == tabKey }?.let { target ->
-            currentTab = target
-            vm.closeBrowseDetail()
-            activePlaylistDetail = null
+            when (target) {
+                TopTab.SETTINGS -> openSettingsFromCurrent()
+                TopTab.PARTY -> openPartyFrom(
+                    if (currentTab == TopTab.SETTINGS) TopTab.SETTINGS else lastMainTab
+                )
+                else -> selectMainTab(target)
+            }
             if (sheetController.isSheetVisible) {
                 sheetController.close(prefs.reduceAnimation)
             }
@@ -700,6 +728,10 @@ fun ArtSongRootApp(
     }
     if (isNowPlayingVisible) {
         BackHandler { sheetController.close(prefs.reduceAnimation) }
+    } else if (currentTab == TopTab.PARTY && !voiceHost.isVisible) {
+        BackHandler {
+            currentTab = partyReturnTab
+        }
     } else if (currentTab == TopTab.HOME &&
         homeSearchQuery.isNotBlank() &&
         !voiceHost.isVisible &&
@@ -713,11 +745,13 @@ fun ArtSongRootApp(
         browseDetailState is BrowseDetailUiState.Hidden
     ) {
         BackHandler {
-            currentTab = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
-                TopTab.LIBRARY
-            } else {
-                TopTab.HOME
-            }
+            selectMainTab(
+                if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
+                    TopTab.LIBRARY
+                } else {
+                    TopTab.HOME
+                }
+            )
         }
     }
 
@@ -827,14 +861,23 @@ fun ArtSongRootApp(
                         }
                 ) {
                     val useSideRail = maxWidth >= 600.dp
+                    val isMainBrowseTab = currentTab == TopTab.HOME ||
+                        currentTab == TopTab.LIBRARY ||
+                        currentTab == TopTab.SEARCH
+                    val hasBlockingDetailOpen = browseDetailState !is BrowseDetailUiState.Hidden ||
+                        activePlaylistDetail != null
+                    val showTopGlassActions = isMainBrowseTab && !hasBlockingDetailOpen
+                    val showFloatingNavBar = !useSideRail && isMainBrowseTab && !hasBlockingDetailOpen
+                    val topActionsEndPadding = if (prefs.voiceButtonEnabled) 118.dp else 64.dp
                     val backdropLayer = rememberGraphicsLayer()
                     var backdropCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
                     var navBarHeightPx by remember { mutableIntStateOf(0) }
-                    LaunchedEffect(useSideRail) {
-                        if (useSideRail) navBarHeightPx = 0
+                    LaunchedEffect(showFloatingNavBar) {
+                        if (!showFloatingNavBar) navBarHeightPx = 0
                     }
-                    val shouldCaptureBackdrop = playbackState.currentTrack != null &&
+                    val shouldCaptureBackdrop = prefs.liquidGlassEnabled &&
                         !isExpandedPastMidpoint &&
+                        (playbackState.currentTrack != null || showTopGlassActions || showFloatingNavBar) &&
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
                     Box(
@@ -867,6 +910,13 @@ fun ArtSongRootApp(
                         modifier = Modifier.fillMaxSize()
                     )
 
+                    val snackbarBottomOffset = when {
+                        showFloatingNavBar && playbackState.currentTrack != null -> 168.dp
+                        showFloatingNavBar -> 96.dp
+                        playbackState.currentTrack != null -> 92.dp
+                        else -> 20.dp
+                    }
+
                     Scaffold(
                         containerColor = if (prefs.wallpaperEnabled) {
                             Color.Transparent
@@ -874,216 +924,76 @@ fun ArtSongRootApp(
                             MaterialTheme.colorScheme.background
                         },
                         contentColor = MaterialTheme.colorScheme.onBackground,
-                        contentWindowInsets = WindowInsets.safeDrawing,
+                        contentWindowInsets = WindowInsets.safeDrawing.only(
+                            WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                        ),
                         snackbarHost = {
                             SnackbarHost(
                                 hostState = snackbarHostState,
-                                modifier = Modifier.padding(
-                                    bottom = if (playbackState.currentTrack != null) 88.dp else 0.dp
-                                )
+                                modifier = Modifier
+                                    .navigationBarsPadding()
+                                    .padding(bottom = snackbarBottomOffset)
                             )
-                        },
-                        bottomBar = {
-                            if (!useSideRail) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                            val navTabsLeading = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
-                                                listOf(TopTab.LIBRARY)
-                                            } else {
-                                                listOf(TopTab.HOME, TopTab.LIBRARY)
-                                            }
-                                            val navTabsTrailing = listOf(TopTab.PARTY, TopTab.SETTINGS)
-                                            val navBarItemColors = if (prefs.wallpaperEnabled) {
-                                                NavigationBarItemDefaults.colors(
-                                                    selectedIconColor = MaterialTheme.colorScheme.onSurface,
-                                                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                                                    indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
-                                                    unselectedIconColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-                                                    unselectedTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                        }
+                    ) { innerPadding ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        ) {
+                            if (useSideRail && showTopGlassActions) {
+                                val railTabs = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
+                                    listOf(TopTab.LIBRARY)
+                                } else {
+                                    listOf(TopTab.HOME, TopTab.LIBRARY, TopTab.SEARCH)
+                                }
+                                val navRailItemColors = if (prefs.wallpaperEnabled) {
+                                    NavigationRailItemDefaults.colors(
+                                        selectedIconColor = MaterialTheme.colorScheme.onSurface,
+                                        selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                        indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                                    )
+                                } else {
+                                    NavigationRailItemDefaults.colors(
+                                        selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                        indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                NavigationRail(
+                                    containerColor = if (prefs.wallpaperEnabled) {
+                                        Color.Black.copy(alpha = 0.34f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .navigationBarsPadding()
+                                ) {
+                                    Spacer(Modifier.height(12.dp))
+                                    railTabs.forEach { tab ->
+                                        val selected = currentTab == tab
+                                        NavigationRailItem(
+                                            selected = selected,
+                                            onClick = { selectMainTab(tab) },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = tab.label
                                                 )
-                                            } else {
-                                                NavigationBarItemDefaults.colors(
-                                                    selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                                                    indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            NavigationBar(
-                                                containerColor = if (prefs.wallpaperEnabled) {
-                                                    Color.Black.copy(alpha = 0.34f)
-                                                } else {
-                                                    NavigationBarDefaults.containerColor
-                                                },
-                                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.onSizeChanged { navBarHeightPx = it.height }
-                                            ) {
-                                                navTabsLeading.forEach { tab ->
-                                                    val selected = currentTab == tab ||
-                                                        (tab == TopTab.HOME && currentTab == TopTab.SEARCH)
-                                                    NavigationBarItem(
-                                                        selected = selected,
-                                                        onClick = {
-                                                            currentTab = tab
-                                                            vm.closeBrowseDetail()
-                                                            activePlaylistDetail = null
-                                                        },
-                                                        icon = {
-                                                            Icon(
-                                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                                contentDescription = tab.label
-                                                            )
-                                                        },
-                                                        label = { Text(tab.label) },
-                                                        colors = navBarItemColors,
-                                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
-                                                    )
-                                                }
-                                                if (prefs.voiceButtonEnabled) {
-                                                    val voiceActive = voiceHost.isVisible
-                                                    val voiceLabel = stringResource(R.string.nav_voice)
-                                                    NavigationBarItem(
-                                                        selected = voiceActive,
-                                                        onClick = launchVoiceWithPermission,
-                                                        icon = {
-                                                            Icon(
-                                                                imageVector = if (voiceActive) Icons.Filled.Mic else Icons.Outlined.Mic,
-                                                                contentDescription = stringResource(R.string.cd_voice_command)
-                                                            )
-                                                        },
-                                                        label = { Text(voiceLabel) },
-                                                        colors = navBarItemColors.copy(
-                                                            unselectedIconColor = MaterialTheme.colorScheme.primary
-                                                        ),
-                                                        modifier = Modifier.testTag("nav_tab_voice")
-                                                    )
-                                                }
-                                                navTabsTrailing.forEach { tab ->
-                                                    val selected = currentTab == tab
-                                                    NavigationBarItem(
-                                                        selected = selected,
-                                                        onClick = {
-                                                            currentTab = tab
-                                                            vm.closeBrowseDetail()
-                                                            activePlaylistDetail = null
-                                                        },
-                                                        icon = {
-                                                            Icon(
-                                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                                contentDescription = tab.label
-                                                            )
-                                                        },
-                                                        label = { Text(tab.label) },
-                                                        colors = navBarItemColors,
-                                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
-                                                    )
-                                                }
-                                            }
-                                        }
+                                            },
+                                            label = { Text(tab.label) },
+                                            colors = navRailItemColors,
+                                            modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}")
+                                        )
                                     }
                                 }
-                            ) { innerPadding ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(innerPadding)
-                                ) {
-                                    if (useSideRail) {
-                                        val railTabsLeading = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
-                                            listOf(TopTab.LIBRARY)
-                                        } else {
-                                            listOf(TopTab.HOME, TopTab.LIBRARY)
-                                        }
-                                        val railTabsTrailing = listOf(TopTab.PARTY, TopTab.SETTINGS)
-                                        val navRailItemColors = if (prefs.wallpaperEnabled) {
-                                            NavigationRailItemDefaults.colors(
-                                                selectedIconColor = MaterialTheme.colorScheme.onSurface,
-                                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                                                indicatorColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
-                                                unselectedIconColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-                                                unselectedTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
-                                            )
-                                        } else {
-                                            NavigationRailItemDefaults.colors(
-                                                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        NavigationRail(
-                                            containerColor = if (prefs.wallpaperEnabled) {
-                                                Color.Black.copy(alpha = 0.34f)
-                                            } else {
-                                                MaterialTheme.colorScheme.surface
-                                            },
-                                            contentColor = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.fillMaxHeight()
-                                        ) {
-                                            Spacer(Modifier.height(12.dp))
-                                            railTabsLeading.forEach { tab ->
-                                                val selected = currentTab == tab ||
-                                                    (tab == TopTab.HOME && currentTab == TopTab.SEARCH)
-                                                NavigationRailItem(
-                                                    selected = selected,
-                                                    onClick = {
-                                                        currentTab = tab
-                                                        vm.closeBrowseDetail()
-                                                        activePlaylistDetail = null
-                                                    },
-                                                    icon = {
-                                                        Icon(
-                                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                            contentDescription = tab.label
-                                                        )
-                                                    },
-                                                    label = { Text(tab.label) },
-                                                    colors = navRailItemColors,
-                                                    modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}")
-                                                )
-                                            }
-                                            if (prefs.voiceButtonEnabled) {
-                                                val voiceActive = voiceHost.isVisible
-                                                val voiceLabel = stringResource(R.string.nav_voice)
-                                                NavigationRailItem(
-                                                    selected = voiceActive,
-                                                    onClick = launchVoiceWithPermission,
-                                                    icon = {
-                                                        Icon(
-                                                            imageVector = if (voiceActive) Icons.Filled.Mic else Icons.Outlined.Mic,
-                                                            contentDescription = stringResource(R.string.cd_voice_command)
-                                                        )
-                                                    },
-                                                    label = { Text(voiceLabel) },
-                                                    colors = navRailItemColors.copy(
-                                                        unselectedIconColor = MaterialTheme.colorScheme.primary
-                                                    ),
-                                                    modifier = Modifier.testTag("nav_rail_voice")
-                                                )
-                                            }
-                                            railTabsTrailing.forEach { tab ->
-                                                val selected = currentTab == tab
-                                                NavigationRailItem(
-                                                    selected = selected,
-                                                    onClick = {
-                                                        currentTab = tab
-                                                        vm.closeBrowseDetail()
-                                                        activePlaylistDetail = null
-                                                    },
-                                                    icon = {
-                                                        Icon(
-                                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                            contentDescription = tab.label
-                                                        )
-                                                    },
-                                                    label = { Text(tab.label) },
-                                                    colors = navRailItemColors,
-                                                    modifier = Modifier.testTag("nav_rail_${tab.name.lowercase()}")
-                                                )
-                                            }
-                                        }
-                                    }
+                            }
 
                                     Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                                         when (currentTab) {
@@ -1104,11 +1014,7 @@ fun ArtSongRootApp(
                                                 onToggleLike = vm::toggleLikeShelfSong,
                                                 onDownload = vm::downloadShelfSong,
                                                 onOpenBrowse = vm::openShelfOrBrowse,
-                                                onOpenSearch = {
-                                                    currentTab = TopTab.SEARCH
-                                                    vm.closeBrowseDetail()
-                                                    activePlaylistDetail = null
-                                                },
+                                                onOpenSearch = { selectMainTab(TopTab.SEARCH) },
                                                 onOpenPipelineInspector = { showPipelineInspector = true },
                                                 onPrewarmVisibleTracks = vm::prewarmVisibleTracks,
                                                 onPrewarmVisibleShelfItems = vm::prewarmVisibleShelfItems,
@@ -1132,7 +1038,8 @@ fun ArtSongRootApp(
                                                 onAddTrackToQueue = vm::enqueueLater,
                                                 onDownloadTrack = { t -> vm.downloadTrack(t) },
                                                 onHideTrack = vm::hideTrack,
-                                                downloadStatusByTrackId = downloadStatusByTrackId
+                                                downloadStatusByTrackId = downloadStatusByTrackId,
+                                                topActionsEndPadding = topActionsEndPadding
                                             )
 
                                             TopTab.LIBRARY -> LibraryScreen(
@@ -1219,7 +1126,8 @@ fun ArtSongRootApp(
                                                 },
                                                 requestedTab = requestedLibraryTab,
                                                 requestedTabToken = requestedLibraryTabToken,
-                                                playNextOnSwipe = prefs.playNextOnSwipe
+                                                playNextOnSwipe = prefs.playNextOnSwipe,
+                                                topActionsEndPadding = topActionsEndPadding
                                             )
 
                                             TopTab.SEARCH -> SearchScreen(
@@ -1247,13 +1155,8 @@ fun ArtSongRootApp(
                                                 onDownload = { t -> vm.downloadTrack(t) },
                                                 onHideTrack = vm::hideTrack,
                                                 onPrewarmVisibleTracks = vm::prewarmVisibleTracks,
-                                                onBack = {
-                                                    currentTab = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
-                                                        TopTab.LIBRARY
-                                                    } else {
-                                                        TopTab.HOME
-                                                    }
-                                                }
+                                                onBack = null,
+                                                topActionsEndPadding = topActionsEndPadding
                                             )
 
                                             TopTab.PARTY -> PartyScreen(
@@ -1274,7 +1177,8 @@ fun ArtSongRootApp(
                                                 onExportPartyQueue = vm::exportPartyQueue,
                                                 onRemoveFromQueue = vm::removeFromQueue,
                                                 onUndoQueue = vm::undoQueueChange,
-                                                onPlayFromQueue = { t -> vm.playTrack(t, playbackState.queue) }
+                                                onPlayFromQueue = { t -> vm.playTrack(t, playbackState.queue) },
+                                                onBack = { currentTab = partyReturnTab }
                                             )
 
                                             TopTab.SETTINGS -> SettingsScreen(
@@ -1345,10 +1249,10 @@ fun ArtSongRootApp(
                                                     currentTab = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
                                                         TopTab.LIBRARY
                                                     } else {
-                                                        TopTab.HOME
+                                                        lastMainTab
                                                     }
                                                 },
-                                                onOpenListenTogether = { currentTab = TopTab.PARTY },
+                                                onOpenListenTogether = { openPartyFrom(TopTab.SETTINGS) },
                                                 dynamicAmbientPalette = currentAmbientPalette,
                                                 onClearLocalLibrary = vm::clearLocalLibrary
                                             )
@@ -1417,26 +1321,47 @@ fun ArtSongRootApp(
                             }
                     }
 
+                    // Floating top-right Liquid Glass Voice (left) and Account Profile / Settings (right) orbs
+                    if (showTopGlassActions) {
+                        LiquidGlassTopActions(
+                            showVoiceButton = prefs.voiceButtonEnabled,
+                            voiceActive = voiceHost.isVisible,
+                            authState = googleAuthState,
+                            onVoiceClick = launchVoiceWithPermission,
+                            onSettingsClick = openSettingsFromCurrent,
+                            backdropLayer = if (shouldCaptureBackdrop) backdropLayer else null,
+                            backdropCoordsProvider = { backdropCoords },
+                            reduceAnimation = prefs.reduceAnimation,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .padding(top = 8.dp, end = 14.dp)
+                        )
+                    }
+
                     // Single floating Liquid Glass mini-player pill rendered as a sibling above the recorded backdrop
                     playbackState.currentTrack?.let { activeTrack ->
                         val miniKey = "mini_${activeTrack.id}"
-                        val navBarHeightDp = with(density) { navBarHeightPx.toDp() }
+                        val navBarHeightDp = with(density) {
+                            if (navBarHeightPx > 0) navBarHeightPx.toDp() else 62.dp
+                        }
                         val miniModifier = when {
                             useSideRail -> Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(start = 88.dp, end = 16.dp, bottom = 14.dp)
+                                .padding(start = if (showTopGlassActions) 88.dp else 16.dp, end = 16.dp, bottom = 14.dp)
                                 .widthIn(max = 560.dp)
-                            navBarHeightPx > 0 -> Modifier
+                            showFloatingNavBar -> Modifier
                                 .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
                                 .padding(horizontal = 12.dp)
-                                .padding(bottom = navBarHeightDp + 10.dp)
+                                .padding(bottom = navBarHeightDp + 20.dp)
                                 .widthIn(max = 560.dp)
                             else -> Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
                                 .padding(horizontal = 12.dp)
-                                .padding(bottom = 90.dp)
+                                .padding(bottom = 12.dp)
                                 .widthIn(max = 560.dp)
                         }
                         MiniPlayerBar(
@@ -1470,6 +1395,38 @@ fun ArtSongRootApp(
                             reduceDynamicBlur = false,
                             reduceAnimation = prefs.reduceAnimation,
                             modifier = miniModifier
+                        )
+                    }
+
+                    // Floating Liquid Glass bottom navigation pill (Home, Offline, Search)
+                    if (showFloatingNavBar) {
+                        val bottomNavTabs = if (prefs.appMode == com.example.data.model.AppMode.LOCAL_ONLY) {
+                            listOf(TopTab.LIBRARY)
+                        } else {
+                            listOf(TopTab.HOME, TopTab.LIBRARY, TopTab.SEARCH)
+                        }
+                        val navItems = bottomNavTabs.map { tab ->
+                            FloatingNavTabItem(
+                                id = tab.name,
+                                label = tab.label,
+                                selectedIcon = tab.selectedIcon,
+                                unselectedIcon = tab.unselectedIcon,
+                                isSelected = currentTab == tab,
+                                testTag = "nav_tab_${tab.name.lowercase()}",
+                                onClick = { selectMainTab(tab) }
+                            )
+                        }
+                        LiquidGlassFloatingNavBar(
+                            items = navItems,
+                            backdropLayer = if (shouldCaptureBackdrop) backdropLayer else null,
+                            backdropCoordsProvider = { backdropCoords },
+                            reduceAnimation = prefs.reduceAnimation,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .widthIn(max = 420.dp)
+                                .onSizeChanged { navBarHeightPx = it.height }
                         )
                     }
                         }
@@ -1643,7 +1600,7 @@ fun ArtSongRootApp(
                         onOpenListenTogether = {
                             showAudioOutputSheet = false
                             sheetController.close(reduceAnimation = prefs.reduceAnimation)
-                            currentTab = TopTab.PARTY
+                            openPartyFrom(lastMainTab)
                         },
                         onToggleSpatialAudio = {
                             vm.updatePreferences { it.copy(spatialAudioEnabled = !it.spatialAudioEnabled) }
@@ -1680,7 +1637,7 @@ fun ArtSongRootApp(
                         onOpenAudioSettings = {
                             showPipelineInspector = false
                             sheetController.close(reduceAnimation = prefs.reduceAnimation)
-                            currentTab = TopTab.SETTINGS
+                            openSettingsFromCurrent()
                         },
                         onDismiss = { showPipelineInspector = false }
                     )

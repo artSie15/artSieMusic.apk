@@ -6,9 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,6 +64,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.HomeShelfItem
@@ -97,8 +101,10 @@ fun SearchScreen(
     onHideTrack: (Track) -> Unit,
     onPrewarmVisibleTracks: (List<Track>) -> Unit = {},
     onBack: (() -> Unit)? = null,
+    topActionsEndPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
+    val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var importUrl by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -124,14 +130,16 @@ fun SearchScreen(
         modifier = modifier
             .fillMaxSize()
             .testTag("search_screen"),
-        contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, 140.dp),
+        contentPadding = PaddingValues(16.dp, 10.dp, 16.dp, 180.dp + navBarBottomInset),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item(key = "search_bar_header") {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = topActionsEndPadding)
             ) {
                 if (onBack != null) {
                     IconButton(

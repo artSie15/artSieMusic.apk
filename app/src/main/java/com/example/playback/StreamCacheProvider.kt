@@ -156,17 +156,7 @@ class StreamCacheProvider(
     private val prewarmCallFactory: Call.Factory = createCallFactory(prewarmHttpClient)
 
     private fun createCallFactory(client: OkHttpClient): Call.Factory = Call.Factory { request ->
-        val url = request.url.toString()
-        val registered = StreamRequestHeadersRegistry.lookup(url)
-        val ua = registered?.userAgent ?: InnerTubeClient.userAgentForStreamUrl(url)
-        val origin = if (registered != null) registered.originUrl else InnerTubeClient.originForStreamUrl(url)
-        val patchedBuilder = request.newBuilder()
-            .header("User-Agent", ua)
-        if (!origin.isNullOrBlank()) {
-            patchedBuilder.header("Origin", origin)
-            patchedBuilder.header("Referer", "$origin/")
-        }
-        client.newCall(patchedBuilder.build())
+        client.newCall(applyStreamRequestHeaders(request))
     }
 
     private fun getOrCreateCache(): SimpleCache {
@@ -918,6 +908,44 @@ class StreamCacheProvider(
         fun calculateDirectorySizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L
             return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+
+        private val httpRangeHeaderRegex = Regex("""^bytes=(\d+)-(\d*)$""", RegexOption.IGNORE_CASE)
+        private val pathClenRegex = Regex("""/clen/(\d+)""")
+
+        fun applyStreamRequestHeaders(request: Request): Request {
+            val url = request.url.toString()
+            val registered = StreamRequestHeadersRegistry.lookup(url)
+            val ua = registered?.userAgent ?: InnerTubeClient.userAgentForStreamUrl(url)
+            val origin = if (registered != null) registered.originUrl else InnerTubeClient.originForStreamUrl(url)
+            val patchedBuilder = request.newBuilder()
+                .header("User-Agent", ua)
+            if (!origin.isNullOrBlank()) {
+                patchedBuilder.header("Origin", origin)
+                patchedBuilder.header("Referer", "$origin/")
+            }
+            if (registered?.preferQueryRange == true) {
+                val rangeHeader = request.header("Range")?.trim()
+                val match = rangeHeader?.let { httpRangeHeaderRegex.matchEntire(it) }
+                if (match != null) {
+                    val startByte = match.groupValues[1].toLongOrNull()
+                    val endRaw = match.groupValues[2]
+                    val endByte = when {
+                        endRaw.isNotBlank() -> endRaw.toLongOrNull()
+                        else -> {
+                            val clen = request.url.queryParameter("clen")?.toLongOrNull()
+                                ?: pathClenRegex.find(request.url.encodedPath)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            if (clen != null && clen > 0L) clen - 1L else null
+                        }
+                    }
+                    if (startByte != null && endByte != null && endByte >= startByte) {
+                        val rewrittenUrl = YouTubeCipherSolver.replaceQueryParam(url, "range", "$startByte-$endByte")
+                        patchedBuilder.url(rewrittenUrl)
+                        patchedBuilder.removeHeader("Range")
+                    }
+                }
+            }
+            return patchedBuilder.build()
         }
 
         fun computeCacheKey(videoId: String?, streamUrl: String): String? {

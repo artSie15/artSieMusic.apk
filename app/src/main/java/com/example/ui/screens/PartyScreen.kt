@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.filled.Close
@@ -94,6 +98,7 @@ fun PartyScreen(
     onRemoveFromQueue: (Int) -> Unit,
     onUndoQueue: () -> Unit,
     onPlayFromQueue: (Track) -> Unit,
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -125,29 +130,42 @@ fun PartyScreen(
     ) {
         val containerMaxHeight = maxHeight
         val scrollState = rememberScrollState()
+        val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Transparent)
                 .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp)
-                .padding(top = 8.dp, bottom = 140.dp),
+                .padding(top = 8.dp, bottom = 128.dp + navBarBottomInset),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 600.dp)
-                    .heightIn(min = (containerMaxHeight - 148.dp).coerceAtLeast(0.dp)),
+                    .heightIn(min = (containerMaxHeight - 136.dp - navBarBottomInset).coerceAtLeast(0.dp)),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Top section: latency pill (no back button), heading, sign-in card
+                // Top section: optional back button + latency pill, heading, sign-in card
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                        horizontalArrangement = if (onBack != null) Arrangement.SpaceBetween else Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (onBack != null) {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier.testTag("party_back_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = stringResource(R.string.cd_back),
+                                    tint = onSurface
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()

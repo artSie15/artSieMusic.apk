@@ -668,10 +668,10 @@ private fun PosterVideoQualityPill(
                     enabled = false
                 )
             } else {
-                availableQualities.forEachIndexed { index, option ->
+                availableQualities.forEach { option ->
                     val isSelected = !isAutoQuality && (
                         option.streamUrl == activeVideoUri ||
-                            (activeOption == null && index == 0 && activeQualityLabel == option.shortPillLabel)
+                            (activeOption == null && activeQualityLabel == option.shortPillLabel)
                         )
                     DropdownMenuItem(
                         text = {

@@ -7,13 +7,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SignalCellularAlt
@@ -533,6 +537,14 @@ fun SettingsScreen(
                     onOpen = { settingsSubScreen = SettingsSubScreen.ACCOUNT_INTEGRATIONS }
                 ),
                 SettingsSearchEntry(
+                    id = "party",
+                    title = "Party · Listen together",
+                    subtitle = "Share a code and play the same music, in time",
+                    icon = Icons.Outlined.Groups,
+                    keywords = listOf("party", "listen together", "room", "friends", "sync", "group", "code", "social"),
+                    onOpen = onOpenListenTogether
+                ),
+                SettingsSearchEntry(
                     id = "wifi_quality",
                     title = "On Wi-Fi",
                     subtitle = "Wi-Fi streaming audio quality",
@@ -682,24 +694,36 @@ fun SettingsScreen(
             MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.62f)
         }
 
+        val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(
             modifier = modifier
                 .fillMaxSize()
                 .testTag("settings_screen"),
-            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 148.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 128.dp + navBarBottomInset),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Large Settings Header (back button intentionally hidden)
+            // Large Settings Header with back button
             item(key = "settings_header") {
-                Column(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("settings_back_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.cd_back),
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     Text(
                         text = stringResource(R.string.settings_title),
                         style = MaterialTheme.typography.displayLarge.copy(
-                            fontSize = 36.sp,
-                            lineHeight = 42.sp,
+                            fontSize = 34.sp,
+                            lineHeight = 40.sp,
                             fontWeight = FontWeight.Bold
                         ),
                         color = MaterialTheme.colorScheme.onSurface
@@ -800,7 +824,7 @@ fun SettingsScreen(
                     )
                 }
 
-                // 2. Account & integrations card (Listen together intentionally hidden)
+                // 2. Account & integrations + Party (Listen together) card
                 item(key = "settings_account_and_social") {
                     SettingsGroupedCard {
                         SettingsNavRow(
@@ -813,6 +837,14 @@ fun SettingsScreen(
                             icon = Icons.Outlined.PersonOutline,
                             onClick = { settingsSubScreen = SettingsSubScreen.ACCOUNT_INTEGRATIONS },
                             testTag = "settings_open_integrations_card"
+                        )
+                        SettingsHairlineDivider()
+                        SettingsNavRow(
+                            title = stringResource(R.string.settings_listen_together_title),
+                            subtitle = stringResource(R.string.settings_listen_together_subtitle),
+                            icon = Icons.Outlined.Groups,
+                            onClick = onOpenListenTogether,
+                            testTag = "settings_open_party_row"
                         )
                     }
                 }

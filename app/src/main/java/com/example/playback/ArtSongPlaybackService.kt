@@ -166,17 +166,7 @@ class ArtSongPlaybackService : MediaLibraryService() {
                 .build()
 
             val streamCallFactory = Call.Factory { request ->
-                val url = request.url.toString()
-                val registered = com.example.data.remote.StreamRequestHeadersRegistry.lookup(url)
-                val ua = registered?.userAgent ?: InnerTubeClient.userAgentForStreamUrl(url)
-                val origin = if (registered != null) registered.originUrl else InnerTubeClient.originForStreamUrl(url)
-                val patchedBuilder = request.newBuilder()
-                    .header("User-Agent", ua)
-                if (!origin.isNullOrBlank()) {
-                    patchedBuilder.header("Origin", origin)
-                    patchedBuilder.header("Referer", "$origin/")
-                }
-                baseHttpClient.newCall(patchedBuilder.build())
+                baseHttpClient.newCall(StreamCacheProvider.applyStreamRequestHeaders(request))
             }
 
             DefaultDataSource.Factory(

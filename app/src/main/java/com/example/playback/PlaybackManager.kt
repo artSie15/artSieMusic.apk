@@ -628,10 +628,12 @@ class PlaybackManager(
                         videoRetryCountByTrackId[current.id] = vAttempts + 1
                         val transient = isTransientNetworkPlaybackError(error)
                         val forceRefresh = !transient || vAttempts >= 1
-                        val retryHeight = if (vAttempts == 0 && activeHeight > 0 && !isRecentQualitySwap) activeHeight else 0
+                        val retryHeight = if (vAttempts == 0 && activeHeight > 0) activeHeight else 0
                         if (retryHeight == 0) {
                             selectedVideoHeightById.remove(current.id)
                             _uiState.value = _uiState.value.copy(isAutoVideoQuality = true)
+                        } else {
+                            selectedVideoHeightById[current.id] = retryHeight
                         }
                         resolveAndSwitchToVideo(
                             track = current,
@@ -1816,9 +1818,15 @@ class PlaybackManager(
             activeVideoHeightPx = option.heightPx,
             activeVideoQualityLabel = option.label,
             isAutoVideoQuality = false,
+            isCurrentTrackArtTrackOnly = false,
             playbackError = null
         )
-        swapActiveMediaItemPreservingPosition(ctrl, liveIdx, merged, useVideo = true)
+        val alreadyLoadedSameUrl =
+            ctrl.currentMediaItem?.localConfiguration?.uri?.toString() == option.streamUrl &&
+                ctrl.playbackState != Player.STATE_IDLE
+        if (!alreadyLoadedSameUrl) {
+            swapActiveMediaItemPreservingPosition(ctrl, liveIdx, merged, useVideo = true)
+        }
     }
 
     fun selectAutoVideoQuality() {

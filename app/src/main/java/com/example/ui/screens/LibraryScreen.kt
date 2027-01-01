@@ -23,11 +23,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -134,6 +137,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.offset
@@ -441,8 +445,11 @@ fun LibraryScreen(
     requestedTab: LibraryTab? = null,
     requestedTabToken: Int = 0,
     playNextOnSwipe: Boolean = false,
+    topActionsEndPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
+    val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val listBottomPadding = 180.dp + navBarBottomInset
     val context = LocalContext.current
     var activeTab by remember { mutableStateOf(LibraryTab.TRACKS) }
     var tracksContentFilter by remember { mutableStateOf(TracksContentFilter.BOTH) }
@@ -664,14 +671,17 @@ fun LibraryScreen(
             .testTag("library_screen")
     ) {
         // Header + Scan Controls
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Offline", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                text = "Offline",
+                style = MaterialTheme.typography.headlineMedium,
+                modifier = Modifier.padding(end = topActionsEndPadding)
+            )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -978,7 +988,7 @@ fun LibraryScreen(
                         contentPadding = PaddingValues(
                             start = 4.dp,
                             end = if (displayedTracks.size > 6 && (fastScrollMode == LibraryFastScrollMode.SCROLL_BAR || trackSectionMap.size > 1)) 38.dp else 4.dp,
-                            bottom = 140.dp
+                            bottom = listBottomPadding
                         ),
                         modifier = Modifier
                             .fillMaxSize()
@@ -1247,7 +1257,7 @@ fun LibraryScreen(
                             start = 16.dp,
                             top = 8.dp,
                             end = if (artistSectionMap.size > 1 && groupedEntries.size > 6) 42.dp else 16.dp,
-                            bottom = 140.dp
+                            bottom = listBottomPadding
                         ),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -1386,7 +1396,7 @@ fun LibraryScreen(
                 val cachedTracksList = remember(cachedOnlineSongs) { cachedOnlineSongs.map { it.track } }
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 140.dp),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, listBottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (showCachedSongsFolder) {
@@ -1655,7 +1665,7 @@ fun LibraryScreen(
                         AlbumArtistsSubTab.PLAYLISTS -> {
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 140.dp),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, listBottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     item {
@@ -1858,7 +1868,7 @@ fun LibraryScreen(
                     LazyColumn(
                         state = likedListState,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 140.dp),
+                        contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, listBottomPadding),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (displayedLikedTracks.isEmpty()) {
@@ -2010,7 +2020,7 @@ fun LibraryScreen(
                 }
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 140.dp),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, listBottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     if (completedDownloadTracks.isNotEmpty()) {
@@ -2262,7 +2272,7 @@ fun LibraryScreen(
                         .weight(1f)
                         .fillMaxWidth()
                         .testTag("hidden_tab_list"),
-                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 140.dp),
+                    contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, listBottomPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     item(key = "hidden_info_banner") {

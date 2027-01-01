@@ -1,0 +1,3 @@
+change the online tab name into "Home" add search button at the bottom tab, use liquid glass as background for the bottom tab and allow it to float same as the mini player so the content or list  will seetru behind, use account profile as settings icon, use liquid glass as background of voice/Settings icon.
+move the settings button on top right corner that will show inside home/offline/search screen,
+move the voice mic button at the left side of settings button, move the party button inside the settings modals under the account & integration,

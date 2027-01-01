@@ -18,12 +18,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -108,6 +111,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.GoogleAuthState
@@ -125,7 +129,6 @@ import com.example.ui.components.ArtworkImage
 import com.example.ui.components.LocalTrackVideoAvailability
 import com.example.ui.components.MediaTypeEmojiBadge
 import com.example.ui.components.OnlineSourceBadge
-import com.example.ui.components.QualityBadgePill
 import com.example.ui.components.ShimmerTrackSkeleton
 import com.example.ui.components.TrackRowItem
 import com.example.ui.components.resolveItemVideoAvailable
@@ -186,6 +189,7 @@ fun HomeScreen(
     onDownloadTrack: (Track) -> Unit = {},
     onHideTrack: (Track) -> Unit = {},
     downloadStatusByTrackId: Map<String, DownloadStatus> = emptyMap(),
+    topActionsEndPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -304,17 +308,19 @@ fun HomeScreen(
             .fillMaxSize()
             .testTag("home_screen")
     ) {
+        val navBarBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 148.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 180.dp + navBarBottomInset),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             item(key = "home_top_header") {
                 HomeTopHeader(
                     authState = authState,
                     pipelineState = pipelineState,
-                    onOpenPipelineInspector = onOpenPipelineInspector
+                    onOpenPipelineInspector = onOpenPipelineInspector,
+                    endPadding = topActionsEndPadding
                 )
             }
 
@@ -599,15 +605,16 @@ fun HomeScreen(
 private fun HomeTopHeader(
     authState: GoogleAuthState,
     pipelineState: AudioPipelineState,
-    onOpenPipelineInspector: () -> Unit
+    onOpenPipelineInspector: () -> Unit,
+    endPadding: Dp = 0.dp
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp),
+            .padding(start = 16.dp, end = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column {
+        Column(modifier = Modifier.padding(end = endPadding)) {
             Text(
                 text = "artSie",
                 style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold)
@@ -619,23 +626,18 @@ private fun HomeTopHeader(
                     "Y Music • Discovery"
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            QualityBadgePill(
-                badge = pipelineState.badge,
-                fidelityScore = pipelineState.fidelityScore,
-                modifier = Modifier
-                    .clickable { onOpenPipelineInspector() }
-                    .testTag("home_pipeline_badge")
-            )
-            if (pipelineState.usbDacConnected) {
+        if (pipelineState.usbDacConnected) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(999.dp)

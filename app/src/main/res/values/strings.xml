@@ -1,12 +1,14 @@
 <resources>
     <string name="app_name">artSie</string>
-    <string name="nav_home">Online</string>
+    <string name="nav_home">Home</string>
     <string name="nav_library">Offline</string>
     <string name="nav_search">Search</string>
     <string name="nav_voice">Voice</string>
     <string name="nav_social">Party</string>
     <string name="nav_settings">Settings</string>
     <string name="cd_voice_command">Voice commands</string>
+    <string name="cd_settings_account">Account and settings</string>
+    <string name="cd_settings_account_signed_in">Account and settings, signed in as %1$s</string>
     <string name="cd_search">Search music</string>
     <string name="cd_album_art">Album artwork</string>
     <string name="cd_play_pause">Play or pause</string>
@@ -42,8 +44,8 @@
     <string name="voice_chip_shuffle_on">Shuffle on</string>
     <string name="voice_chip_sleep_timer">Sleep timer 15 min</string>
     <string name="settings_voice_title">Voice Control</string>
-    <string name="settings_voice_button_title">Voice Button in Navigation Bar</string>
-    <string name="settings_voice_button_subtitle">Show the microphone button in the bottom navigation bar</string>
+    <string name="settings_voice_button_title">Voice Button Next to Settings</string>
+    <string name="settings_voice_button_subtitle">Show the microphone button to the left of the account profile icon</string>
     <string name="settings_voice_tts_title">Spoken Voice Feedback</string>
     <string name="settings_voice_tts_subtitle">Read command confirmations aloud with Text-to-Speech</string>
     <string name="theme_palette_custom_hint">Tap Text, Accent, or Teal to pick any color</string>
@@ -267,7 +269,7 @@
     <string name="settings_app_mode_local_only">Local only</string>
     <string name="settings_account_title">Account &amp; integrations</string>
     <string name="settings_account_not_signed_in">Not signed in</string>
-    <string name="settings_listen_together_title">Listen together</string>
+    <string name="settings_listen_together_title">Party · Listen together</string>
     <string name="settings_listen_together_subtitle">Share a code and play the same music, in time</string>
     <string name="settings_audio_quality_header">AUDIO QUALITY</string>
     <string name="settings_sources_title">Sources</string>
