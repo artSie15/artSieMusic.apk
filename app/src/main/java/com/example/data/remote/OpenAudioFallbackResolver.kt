@@ -196,6 +196,7 @@ class OpenAudioFallbackResolver(
             val resolvedUrl = resolveSoundCloudTranscodingUrl(candidate.transcoding.apiUrl, clientId)
                 ?: continue
             if (resolvedUrl in excludedUrls) continue
+            StreamRequestHeadersRegistry.register(resolvedUrl, USER_AGENT_BROWSER, null)
             if (!verifyStream(resolvedUrl, USER_AGENT_BROWSER)) continue
 
             val codec = if (candidate.transcoding.protocol == "hls" || InnerTubeClient.isHlsStreamUrl(resolvedUrl)) {
@@ -321,14 +322,17 @@ class OpenAudioFallbackResolver(
         ).distinctBy { it.first }
 
         for ((streamUrl, bitrate) in candidates) {
-            if (streamUrl !in excludedUrls && streamUrl.startsWith("https://") && verifyStream(streamUrl, USER_AGENT_BROWSER)) {
-                return ResolvedAudioStream(
-                    url = streamUrl,
-                    codec = AudioCodec.M4A,
-                    bitrateKbps = bitrate,
-                    expiresAtMs = System.currentTimeMillis() + 30 * 60_000L,
-                    clientUsed = "JioSaavn-$bitrate"
-                )
+            if (streamUrl !in excludedUrls && streamUrl.startsWith("https://")) {
+                StreamRequestHeadersRegistry.register(streamUrl, USER_AGENT_BROWSER, null)
+                if (verifyStream(streamUrl, USER_AGENT_BROWSER)) {
+                    return ResolvedAudioStream(
+                        url = streamUrl,
+                        codec = AudioCodec.M4A,
+                        bitrateKbps = bitrate,
+                        expiresAtMs = System.currentTimeMillis() + 30 * 60_000L,
+                        clientUsed = "JioSaavn-$bitrate"
+                    )
+                }
             }
         }
         return null
@@ -381,14 +385,17 @@ class OpenAudioFallbackResolver(
         }
         for ((trackId, _) in scored.sortedByDescending { it.second }.take(3)) {
             val streamUrl = "$host/v1/tracks/$trackId/stream?app_name=artSong"
-            if (streamUrl !in excludedUrls && verifyStream(streamUrl, USER_AGENT_BROWSER)) {
-                return ResolvedAudioStream(
-                    url = streamUrl,
-                    codec = AudioCodec.MP3,
-                    bitrateKbps = 320,
-                    expiresAtMs = System.currentTimeMillis() + 30 * 60_000L,
-                    clientUsed = "Audius"
-                )
+            if (streamUrl !in excludedUrls) {
+                StreamRequestHeadersRegistry.register(streamUrl, USER_AGENT_BROWSER, null)
+                if (verifyStream(streamUrl, USER_AGENT_BROWSER)) {
+                    return ResolvedAudioStream(
+                        url = streamUrl,
+                        codec = AudioCodec.MP3,
+                        bitrateKbps = 320,
+                        expiresAtMs = System.currentTimeMillis() + 30 * 60_000L,
+                        clientUsed = "Audius"
+                    )
+                }
             }
         }
         return null

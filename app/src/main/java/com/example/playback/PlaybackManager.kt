@@ -126,12 +126,18 @@ class PlaybackManager(
     private var lookaheadJob: Job? = null
     private var bufferingWatchdogJob: Job? = null
     private var activeRetryJob: Job? = null
+    private var proactiveRefreshJob: Job? = null
     private var videoResolveJob: Job? = null
     private var videoQualitiesJob: Job? = null
     private var isResolvingActiveTrack = false
     private var isBufferingActiveTrack = false
     private var lastPlaybackBusyReported = false
     private var stallRecoveryCount = 0
+    private var onlineErrorRecoveryAttempts = 0
+    private var prematureEndRecoveryCount = 0
+    private var lastProactiveRefreshTrackId: String? = null
+    private var lastProactiveRefreshAtMs: Long = 0L
+    @Volatile private var userExplicitlyPaused = false
     @Volatile private var trackTransitionGeneration: Long = 0L
     private var healthyProgressTrackId: String? = null
     private var healthyProgressUrl: String? = null
@@ -139,8 +145,8 @@ class PlaybackManager(
     private var healthyProgressResetDoneForActive: Boolean = false
     internal val eventLogger = PlaybackEventLogger { tag, msg -> logger.log(tag, msg) }
     internal val sourceStateMachine = PlaybackSourceStateMachine(
-        maxTransientRetries = 3,
-        maxAuthRefreshes = 2,
+        maxTransientRetries = 4,
+        maxAuthRefreshes = 3,
         healthyPlaybackThresholdMs = HEALTHY_PLAYBACK_THRESHOLD_MS,
         defaultCooldownTtlMs = DEFAULT_COOLDOWN_TTL_MS,
         minCooldownTtlMs = MIN_COOLDOWN_TTL_MS,
@@ -250,6 +256,8 @@ class PlaybackManager(
         trackTransitionGeneration++
         activeRetryJob?.cancel(CancellationException(reason))
         activeRetryJob = null
+        proactiveRefreshJob?.cancel(CancellationException(reason))
+        proactiveRefreshJob = null
         seekResolveJob?.cancel(CancellationException(reason))
         seekResolveJob = null
         bufferingWatchdogJob?.cancel(CancellationException(reason))
@@ -412,6 +420,8 @@ class PlaybackManager(
                 if (isPlaying) {
                     consecutiveFailureCount = 0
                     stallRecoveryCount = 0
+                    onlineErrorRecoveryAttempts = 0
+                    prematureEndRecoveryCount = 0
                     isBufferingActiveTrack = false
                     bufferingWatchdogJob?.cancel()
                     refreshPlaybackBusyState()
@@ -471,7 +481,11 @@ class PlaybackManager(
                                 if (resolved != null && !resolved.isUnresolvedRemoteUri &&
                                     player.currentMediaItemIndex == idx &&
                                     _uiState.value.queue.getOrNull(idx)?.id == target.id &&
-                                    !player.isPlaying &&
+                                    shouldResumeAfterRecovery(
+                                        userExplicitlyPaused = userExplicitlyPaused,
+                                        sameTrack = true,
+                                        isPlaying = player.isPlaying
+                                    ) &&
                                     !(_uiState.value.isVideoModeActive && _uiState.value.activeVideoUri != null)
                                 ) {
                                     updateQueueTrackAt(idx, resolved)
@@ -483,13 +497,37 @@ class PlaybackManager(
                                 } else if (resolved == null &&
                                     _uiState.value.queue.getOrNull(idx)?.id == target.id
                                 ) {
-                                    val errMsg = result.exceptionOrNull()?.message
-                                        ?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
-                                        ?: "Could not load stream for '${target.title}'."
-                                    _uiState.value = _uiState.value.copy(
-                                        playbackError = errMsg,
-                                        requiresGoogleSignIn = false
-                                    )
+                                    val err = result.exceptionOrNull()
+                                    val errClass = PlaybackErrorClassifier.classifyThrowable(err)
+                                    if (!userExplicitlyPaused &&
+                                        errClass.bucket != PlaybackErrorBucket.PERMANENT &&
+                                        onlineErrorRecoveryAttempts < MAX_ONLINE_RECOVERY_ATTEMPTS
+                                    ) {
+                                        onlineErrorRecoveryAttempts++
+                                        val retryDelay = RetryPolicy.computeBackoffDelayMs(
+                                            attempt = onlineErrorRecoveryAttempts,
+                                            baseDelayMs = 800L,
+                                            maxDelayMs = 6_000L,
+                                            retryAfterMs = errClass.retryAfterMs
+                                        )
+                                        scheduleOnlineTrackRecovery(
+                                            player = player,
+                                            track = target,
+                                            index = idx,
+                                            resumePosMs = 0L,
+                                            forceRefresh = true,
+                                            delayMs = retryDelay,
+                                            expectedGen = trackTransitionGeneration
+                                        )
+                                    } else {
+                                        val errMsg = err?.message
+                                            ?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
+                                            ?: "Could not load stream for '${target.title}'."
+                                        _uiState.value = _uiState.value.copy(
+                                            playbackError = errMsg,
+                                            requiresGoogleSignIn = false
+                                        )
+                                    }
                                 }
                             } finally {
                                 isResolvingActiveTrack = false
@@ -532,6 +570,9 @@ class PlaybackManager(
                     cancelInFlightTrackWork("media_item_transition")
                     videoQualitiesJob?.cancel()
                     swappingVideoQualityTrackId = null
+                    onlineErrorRecoveryAttempts = 0
+                    prematureEndRecoveryCount = 0
+                    stallRecoveryCount = 0
                     healthyProgressTrackId = current?.id
                     healthyProgressUrl = nextActiveVideoUri ?: current?.uri
                     healthyProgressAnchorPosMs = 0L
@@ -609,6 +650,7 @@ class PlaybackManager(
                 if (playbackState == Player.STATE_READY) {
                     consecutiveFailureCount = 0
                     stallRecoveryCount = 0
+                    onlineErrorRecoveryAttempts = 0
                     val idx = player.currentMediaItemIndex
                     if (idx in _uiState.value.queue.indices) {
                         scheduleLookahead(idx, delayMs = 450L)
@@ -620,14 +662,53 @@ class PlaybackManager(
                     _uiState.value = _uiState.value.copy(isPlaying = actuallyPlaying)
                     if (actuallyPlaying) startPositionTicker() else positionTickerJob?.cancel()
                 }
-                if (playbackState == Player.STATE_ENDED &&
-                    (prefs.autoplayMode != AutoplayMode.OFF || prefs.continueToNextAlbum)
-                ) {
-                    triggerAutoplay()
+                if (playbackState == Player.STATE_ENDED) {
+                    val idx = player.currentMediaItemIndex
+                    val activeTrack = _uiState.value.queue.getOrNull(idx) ?: _uiState.value.currentTrack
+                    val curPos = player.currentPosition.coerceAtLeast(0L)
+                    val expectedDur = maxOf(
+                        player.duration.coerceAtLeast(0L),
+                        activeTrack?.durationMs ?: 0L
+                    )
+                    val hasResolver = streamingResultResolver != null || streamingUriResolver != null
+                    if (activeTrack != null &&
+                        hasResolver &&
+                        !userExplicitlyPaused &&
+                        prematureEndRecoveryCount < MAX_PREMATURE_END_RECOVERIES &&
+                        isPrematureRemoteEnd(isRemoteTrack(activeTrack), curPos, expectedDur)
+                    ) {
+                        prematureEndRecoveryCount++
+                        logger.log(
+                            "Playback",
+                            "Detected premature end for '${activeTrack.title}' at ${curPos}ms/${expectedDur}ms; recovering stream"
+                        )
+                        scheduleOnlineTrackRecovery(
+                            player = player,
+                            track = activeTrack,
+                            index = idx,
+                            resumePosMs = curPos,
+                            forceRefresh = true,
+                            delayMs = 250L,
+                            expectedGen = trackTransitionGeneration
+                        )
+                        return
+                    }
+                    if (prefs.autoplayMode != AutoplayMode.OFF || prefs.continueToNextAlbum) {
+                        triggerAutoplay()
+                    }
                 }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady) {
+                    userExplicitlyPaused = false
+                } else if (
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM
+                ) {
+                    userExplicitlyPaused = true
+                }
                 updateBufferingStateAndWatchdog(player)
             }
 
@@ -730,9 +811,11 @@ class PlaybackManager(
                                 delay(vDecision.delayMs)
                                 if (errorGen != trackTransitionGeneration) return@launch
                                 if (player.currentMediaItemIndex == idx &&
-                                    _uiState.value.queue.getOrNull(idx)?.id == current.id &&
-                                    !player.isPlaying &&
-                                    player.playWhenReady
+                                    shouldResumeAfterRecovery(
+                                        userExplicitlyPaused = userExplicitlyPaused,
+                                        sameTrack = _uiState.value.queue.getOrNull(idx)?.id == current.id,
+                                        isPlaying = player.isPlaying
+                                    )
                                 ) {
                                     player.seekTo(idx, resumePositionMs)
                                     player.prepare()
@@ -808,9 +891,11 @@ class PlaybackManager(
                                     ensureActive()
                                     if (errorGen != trackTransitionGeneration) return@launch
                                     if (player.currentMediaItemIndex == idx &&
-                                        _uiState.value.queue.getOrNull(idx)?.id == current.id &&
-                                        !player.isPlaying &&
-                                        player.playWhenReady
+                                        shouldResumeAfterRecovery(
+                                            userExplicitlyPaused = userExplicitlyPaused,
+                                            sameTrack = _uiState.value.queue.getOrNull(idx)?.id == current.id,
+                                            isPlaying = player.isPlaying
+                                        )
                                     ) {
                                         player.seekTo(idx, resumePositionMs)
                                         player.prepare()
@@ -832,9 +917,11 @@ class PlaybackManager(
                                     try {
                                         if (errorGen != trackTransitionGeneration ||
                                             player.currentMediaItemIndex != idx ||
-                                            _uiState.value.queue.getOrNull(idx)?.id != current.id ||
-                                            player.isPlaying ||
-                                            !player.playWhenReady
+                                            !shouldResumeAfterRecovery(
+                                                userExplicitlyPaused = userExplicitlyPaused,
+                                                sameTrack = _uiState.value.queue.getOrNull(idx)?.id == current.id,
+                                                isPlaying = player.isPlaying
+                                            )
                                         ) {
                                             return@launch
                                         }
@@ -856,8 +943,11 @@ class PlaybackManager(
                                         if (refreshed != null && !refreshed.isUnresolvedRemoteUri) {
                                             if (idx in 0 until player.mediaItemCount &&
                                                 player.currentMediaItemIndex == idx &&
-                                                !player.isPlaying &&
-                                                player.playWhenReady
+                                                shouldResumeAfterRecovery(
+                                                    userExplicitlyPaused = userExplicitlyPaused,
+                                                    sameTrack = true,
+                                                    isPlaying = player.isPlaying
+                                                )
                                             ) {
                                                 updateQueueTrackAt(idx, refreshed)
                                                 player.replaceMediaItem(idx, toMediaItem(refreshed))
@@ -872,6 +962,34 @@ class PlaybackManager(
                                         }
                                         val err = result.exceptionOrNull()
                                         val refreshClass = PlaybackErrorClassifier.classifyThrowable(err)
+                                        if (!userExplicitlyPaused && onlineErrorRecoveryAttempts < MAX_ONLINE_RECOVERY_ATTEMPTS) {
+                                            onlineErrorRecoveryAttempts++
+                                            val retryDelay = RetryPolicy.computeBackoffDelayMs(
+                                                attempt = onlineErrorRecoveryAttempts,
+                                                baseDelayMs = 800L,
+                                                maxDelayMs = 6_000L,
+                                                retryAfterMs = refreshClass.retryAfterMs
+                                            )
+                                            eventLogger.logRetry(
+                                                trackId = current.id,
+                                                url = current.uri,
+                                                httpStatus = refreshClass.httpStatus,
+                                                attempt = onlineErrorRecoveryAttempts,
+                                                remainingBufferMs = remainingBufferMs,
+                                                delayMs = retryDelay,
+                                                reason = "online_refresh_retry_${refreshClass.reason}"
+                                            )
+                                            scheduleOnlineTrackRecovery(
+                                                player = player,
+                                                track = current,
+                                                index = idx,
+                                                resumePosMs = resumePositionMs,
+                                                forceRefresh = true,
+                                                delayMs = retryDelay,
+                                                expectedGen = errorGen
+                                            )
+                                            return@launch
+                                        }
                                         if (refreshClass.bucket == PlaybackErrorBucket.PERMANENT ||
                                             sourceStateMachine.hasExhaustedRetries(current.id, current.uri)
                                         ) {
@@ -890,11 +1008,11 @@ class PlaybackManager(
                                         val msg = rawMsg ?: if (current.isOpenMusicTrack) {
                                             "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"}."
                                         } else {
-                                            "Could not load audio stream for '${current.title}'"
+                                            "Stream interrupted for '${current.title}' — tap play to retry."
                                         }
                                         eventLogger.logFallbackUsed(
                                             trackId = current.id,
-                                            source = "queue_advance_or_error",
+                                            source = "pause_keep_track",
                                             httpStatus = refreshClass.httpStatus,
                                             remainingBufferMs = remainingBufferMs,
                                             reason = refreshClass.reason
@@ -903,7 +1021,7 @@ class PlaybackManager(
                                             player = player,
                                             reason = msg,
                                             requiresSignIn = false,
-                                            autoAdvance = !current.isOpenMusicTrack
+                                            autoAdvance = shouldAutoAdvanceOnPlaybackError(isRemoteTrack = true)
                                         )
                                     } catch (e: CancellationException) {
                                         throw e
@@ -929,9 +1047,11 @@ class PlaybackManager(
                                     try {
                                         if (errorGen != trackTransitionGeneration ||
                                             player.currentMediaItemIndex != idx ||
-                                            _uiState.value.queue.getOrNull(idx)?.id != current.id ||
-                                            player.isPlaying ||
-                                            !player.playWhenReady
+                                            !shouldResumeAfterRecovery(
+                                                userExplicitlyPaused = userExplicitlyPaused,
+                                                sameTrack = _uiState.value.queue.getOrNull(idx)?.id == current.id,
+                                                isPlaying = player.isPlaying
+                                            )
                                         ) {
                                             return@launch
                                         }
@@ -956,8 +1076,11 @@ class PlaybackManager(
                                         ) {
                                             if (idx in 0 until player.mediaItemCount &&
                                                 player.currentMediaItemIndex == idx &&
-                                                !player.isPlaying &&
-                                                player.playWhenReady
+                                                shouldResumeAfterRecovery(
+                                                    userExplicitlyPaused = userExplicitlyPaused,
+                                                    sameTrack = true,
+                                                    isPlaying = player.isPlaying
+                                                )
                                             ) {
                                                 updateQueueTrackAt(idx, alternate)
                                                 player.replaceMediaItem(idx, toMediaItem(alternate))
@@ -970,16 +1093,34 @@ class PlaybackManager(
                                             _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
                                             return@launch
                                         }
+                                        if (!userExplicitlyPaused && onlineErrorRecoveryAttempts < MAX_ONLINE_RECOVERY_ATTEMPTS) {
+                                            onlineErrorRecoveryAttempts++
+                                            val retryDelay = RetryPolicy.computeBackoffDelayMs(
+                                                attempt = onlineErrorRecoveryAttempts,
+                                                baseDelayMs = 1_000L,
+                                                maxDelayMs = 8_000L
+                                            )
+                                            scheduleOnlineTrackRecovery(
+                                                player = player,
+                                                track = current,
+                                                index = idx,
+                                                resumePosMs = resumePositionMs,
+                                                forceRefresh = true,
+                                                delayMs = retryDelay,
+                                                expectedGen = errorGen
+                                            )
+                                            return@launch
+                                        }
                                         val err = result.exceptionOrNull()
                                         val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
                                         val msg = rawMsg ?: if (current.isOpenMusicTrack) {
                                             "Unable to stream '${current.title}' from ${current.onlineSourceDisplayName ?: "online source"}."
                                         } else {
-                                            "Could not load audio stream for '${current.title}'"
+                                            "Stream interrupted for '${current.title}' — tap play to retry."
                                         }
                                         eventLogger.logFallbackUsed(
                                             trackId = current.id,
-                                            source = "queue_advance_or_error",
+                                            source = "pause_keep_track",
                                             httpStatus = decision.httpStatus,
                                             remainingBufferMs = remainingBufferMs,
                                             reason = decision.reason
@@ -988,7 +1129,7 @@ class PlaybackManager(
                                             player = player,
                                             reason = msg,
                                             requiresSignIn = false,
-                                            autoAdvance = !current.isOpenMusicTrack
+                                            autoAdvance = shouldAutoAdvanceOnPlaybackError(isRemoteTrack = true)
                                         )
                                     } catch (e: CancellationException) {
                                         throw e
@@ -999,6 +1140,10 @@ class PlaybackManager(
                         }
                     }
                 } else if (isUnresolvedRemote && hasResolver) {
+                    if (seekResolveJob?.isActive == true) {
+                        // Avoid racing a second concurrent resolve against onMediaItemTransition.
+                        return
+                    }
                     activeRetryJob = scope.launch {
                         try {
                             if (errorGen != trackTransitionGeneration ||
@@ -1025,8 +1170,11 @@ class PlaybackManager(
                             if (resolved != null && !resolved.isUnresolvedRemoteUri) {
                                 if (idx in 0 until player.mediaItemCount &&
                                     player.currentMediaItemIndex == idx &&
-                                    !player.isPlaying &&
-                                    player.playWhenReady
+                                    shouldResumeAfterRecovery(
+                                        userExplicitlyPaused = userExplicitlyPaused,
+                                        sameTrack = true,
+                                        isPlaying = player.isPlaying
+                                    )
                                 ) {
                                     updateQueueTrackAt(idx, resolved)
                                     player.replaceMediaItem(idx, toMediaItem(resolved))
@@ -1036,6 +1184,24 @@ class PlaybackManager(
                                 _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
                                 return@launch
                             }
+                            if (!userExplicitlyPaused && onlineErrorRecoveryAttempts < MAX_ONLINE_RECOVERY_ATTEMPTS) {
+                                onlineErrorRecoveryAttempts++
+                                val retryDelay = RetryPolicy.computeBackoffDelayMs(
+                                    attempt = onlineErrorRecoveryAttempts,
+                                    baseDelayMs = 800L,
+                                    maxDelayMs = 6_000L
+                                )
+                                scheduleOnlineTrackRecovery(
+                                    player = player,
+                                    track = current,
+                                    index = idx,
+                                    resumePosMs = 0L,
+                                    forceRefresh = true,
+                                    delayMs = retryDelay,
+                                    expectedGen = errorGen
+                                )
+                                return@launch
+                            }
                             val err = result.exceptionOrNull()
                             val rawMsg = err?.message?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
                             val msg = rawMsg ?: "Could not load audio stream for '${current.title}'"
@@ -1043,7 +1209,7 @@ class PlaybackManager(
                                 player = player,
                                 reason = msg,
                                 requiresSignIn = false,
-                                autoAdvance = !current.isOpenMusicTrack
+                                autoAdvance = shouldAutoAdvanceOnPlaybackError(isRemoteTrack = true)
                             )
                         } catch (e: CancellationException) {
                             throw e
@@ -1060,7 +1226,9 @@ class PlaybackManager(
                 fallbackAfterPlayerError(
                     player = player,
                     reason = fallbackMsg,
-                    autoAdvance = current?.isOpenMusicTrack != true
+                    autoAdvance = shouldAutoAdvanceOnPlaybackError(
+                        isRemoteTrack = isResolvableRemote || isRemoteTrack(current)
+                    )
                 )
             }
         })
@@ -1088,15 +1256,15 @@ class PlaybackManager(
             val startPos = player.currentPosition.coerceAtLeast(0L)
             var lastBuffered = player.bufferedPosition.coerceAtLeast(0L)
             var progressExtensions = 0
+            var watchdogRefreshAttempts = 0
             val waitMs = if (startPos < 1_000L) 10_000L else 12_000L
 
             while (true) {
                 delay(waitMs)
                 ensureActive()
-                if (watchdogGen != trackTransitionGeneration) return@launch
+                if (watchdogGen != trackTransitionGeneration || userExplicitlyPaused) return@launch
                 val latest = _uiState.value.queue.getOrNull(idx)
                 if (player.playbackState != Player.STATE_BUFFERING ||
-                    !player.playWhenReady ||
                     player.currentMediaItemIndex != idx ||
                     latest?.id != trackId
                 ) {
@@ -1134,6 +1302,7 @@ class PlaybackManager(
                         delay(decision.delayMs)
                         ensureActive()
                         if (watchdogGen != trackTransitionGeneration ||
+                            userExplicitlyPaused ||
                             player.currentMediaItemIndex != idx ||
                             _uiState.value.queue.getOrNull(idx)?.id != trackId
                         ) {
@@ -1142,22 +1311,23 @@ class PlaybackManager(
                         player.seekTo(idx, curPos)
                         player.prepare()
                         player.play()
-                        return@launch
+                        continue
                     }
                 }
-                if (stallRecoveryCount <= 2 &&
+                if (watchdogRefreshAttempts < MAX_WATCHDOG_REFRESH_ATTEMPTS &&
                     _uiState.value.isVideoModeActive &&
                     !latest.hasDirectVideoContainer &&
                     !_uiState.value.activeVideoUri.isNullOrBlank() &&
                     (streamingVideoByHeightResolver != null || streamingVideoResolver != null)
                 ) {
-                    stallRecoveryCount = 3
+                    watchdogRefreshAttempts++
+                    stallRecoveryCount = watchdogRefreshAttempts
                     val stalledVideoUri = _uiState.value.activeVideoUri!!
                     eventLogger.logUrlRefresh(
                         trackId = latest.id,
                         url = stalledVideoUri,
                         httpStatus = null,
-                        attempt = 1,
+                        attempt = watchdogRefreshAttempts,
                         remainingBufferMs = remainingBufferMs,
                         reason = "video_buffer_stall"
                     )
@@ -1172,16 +1342,17 @@ class PlaybackManager(
                     )
                     return@launch
                 }
-                if (stallRecoveryCount <= 2 &&
+                if (watchdogRefreshAttempts < MAX_WATCHDOG_REFRESH_ATTEMPTS &&
                     (latest.id.startsWith("ytm_") || latest.isOpenMusicTrack) &&
                     (streamingResultResolver != null || streamingUriResolver != null)
                 ) {
-                    stallRecoveryCount = 3
+                    watchdogRefreshAttempts++
+                    stallRecoveryCount = watchdogRefreshAttempts
                     eventLogger.logUrlRefresh(
                         trackId = latest.id,
                         url = latest.uri,
                         httpStatus = null,
-                        attempt = 1,
+                        attempt = watchdogRefreshAttempts,
                         remainingBufferMs = remainingBufferMs,
                         reason = "audio_buffer_stall"
                     )
@@ -1194,13 +1365,15 @@ class PlaybackManager(
                         refreshPlaybackBusyState()
                     }
                     ensureActive()
-                    if (watchdogGen != trackTransitionGeneration) return@launch
+                    if (watchdogGen != trackTransitionGeneration || userExplicitlyPaused) return@launch
                     if (refreshed != null &&
                         !refreshed.isUnresolvedRemoteUri &&
                         player.currentMediaItemIndex == idx &&
-                        _uiState.value.queue.getOrNull(idx)?.id == trackId &&
-                        !player.isPlaying &&
-                        player.playWhenReady
+                        shouldResumeAfterRecovery(
+                            userExplicitlyPaused = userExplicitlyPaused,
+                            sameTrack = _uiState.value.queue.getOrNull(idx)?.id == trackId,
+                            isPlaying = player.isPlaying
+                        )
                     ) {
                         updateQueueTrackAt(idx, refreshed)
                         if (idx in 0 until player.mediaItemCount) {
@@ -1211,9 +1384,158 @@ class PlaybackManager(
                             player.prepare()
                             player.play()
                         }
+                        // Keep watching in case the refreshed URL also stalls.
+                        continue
                     }
+                    // Refresh failed transiently; wait briefly and retry instead of freezing forever.
+                    delay(RetryPolicy.computeBackoffDelayMs(attempt = watchdogRefreshAttempts, baseDelayMs = 1_500L, maxDelayMs = 6_000L))
+                    continue
                 }
                 return@launch
+            }
+        }
+    }
+
+    private fun scheduleOnlineTrackRecovery(
+        player: Player,
+        track: Track,
+        index: Int,
+        resumePosMs: Long,
+        forceRefresh: Boolean,
+        delayMs: Long,
+        expectedGen: Long
+    ) {
+        activeRetryJob?.cancel(CancellationException("superseded_by_online_recovery"))
+        activeRetryJob = scope.launch {
+            try {
+                if (delayMs > 0L) delay(delayMs)
+                ensureActive()
+                if (expectedGen != trackTransitionGeneration ||
+                    userExplicitlyPaused ||
+                    player.currentMediaItemIndex != index ||
+                    _uiState.value.queue.getOrNull(index)?.id != track.id
+                ) {
+                    return@launch
+                }
+                isResolvingActiveTrack = true
+                refreshPlaybackBusyState()
+                val result = try {
+                    resolveTrackResult(track, forceRefresh)
+                } finally {
+                    isResolvingActiveTrack = false
+                    refreshPlaybackBusyState()
+                }
+                ensureActive()
+                if (expectedGen != trackTransitionGeneration ||
+                    _uiState.value.queue.getOrNull(index)?.id != track.id
+                ) {
+                    return@launch
+                }
+                val refreshed = result.getOrNull()
+                if (refreshed != null && !refreshed.isUnresolvedRemoteUri) {
+                    if (index in 0 until player.mediaItemCount &&
+                        player.currentMediaItemIndex == index &&
+                        shouldResumeAfterRecovery(
+                            userExplicitlyPaused = userExplicitlyPaused,
+                            sameTrack = true,
+                            isPlaying = player.isPlaying
+                        )
+                    ) {
+                        updateQueueTrackAt(index, refreshed)
+                        player.replaceMediaItem(index, toMediaItem(refreshed))
+                        if (resumePosMs > 1_500L) {
+                            player.seekTo(index, resumePosMs)
+                        }
+                        player.prepare()
+                        player.play()
+                    }
+                    _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
+                    return@launch
+                }
+                if (!userExplicitlyPaused && onlineErrorRecoveryAttempts < MAX_ONLINE_RECOVERY_ATTEMPTS) {
+                    onlineErrorRecoveryAttempts++
+                    val errClass = PlaybackErrorClassifier.classifyThrowable(result.exceptionOrNull())
+                    val nextDelay = RetryPolicy.computeBackoffDelayMs(
+                        attempt = onlineErrorRecoveryAttempts,
+                        baseDelayMs = 1_000L,
+                        maxDelayMs = 8_000L,
+                        retryAfterMs = errClass.retryAfterMs
+                    )
+                    scheduleOnlineTrackRecovery(
+                        player = player,
+                        track = track,
+                        index = index,
+                        resumePosMs = resumePosMs,
+                        forceRefresh = true,
+                        delayMs = nextDelay,
+                        expectedGen = expectedGen
+                    )
+                    return@launch
+                }
+                val errMsg = result.exceptionOrNull()?.message
+                    ?.takeIf { it.isNotBlank() && !InnerTubeClient.isBotCheckError(it) }
+                    ?: "Stream interrupted for '${track.title}' — tap play to retry."
+                fallbackAfterPlayerError(
+                    player = player,
+                    reason = errMsg,
+                    requiresSignIn = false,
+                    autoAdvance = shouldAutoAdvanceOnPlaybackError(isRemoteTrack = true)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
+    }
+
+    private fun refreshActiveTrackPreservingPosition(
+        ctrl: MediaController,
+        index: Int,
+        track: Track,
+        resumePosMs: Long,
+        resumePlayback: Boolean
+    ) {
+        if (streamingResultResolver == null && streamingUriResolver == null) return
+        val expectedGen = trackTransitionGeneration
+        lastProactiveRefreshTrackId = track.id
+        lastProactiveRefreshAtMs = System.currentTimeMillis()
+        proactiveRefreshJob?.cancel(CancellationException("superseded_proactive_refresh"))
+        proactiveRefreshJob = scope.launch {
+            try {
+                isResolvingActiveTrack = true
+                refreshPlaybackBusyState()
+                val refreshed = try {
+                    resolveTrackResult(track, true).getOrNull()
+                } finally {
+                    isResolvingActiveTrack = false
+                    refreshPlaybackBusyState()
+                }
+                ensureActive()
+                if (expectedGen != trackTransitionGeneration ||
+                    _uiState.value.queue.getOrNull(index)?.id != track.id
+                ) {
+                    return@launch
+                }
+                if (refreshed != null &&
+                    !refreshed.isUnresolvedRemoteUri &&
+                    index in 0 until ctrl.mediaItemCount &&
+                    ctrl.currentMediaItemIndex == index
+                ) {
+                    val livePos = ctrl.currentPosition.coerceAtLeast(resumePosMs)
+                    val shouldPlay = resumePlayback && !userExplicitlyPaused
+                    updateQueueTrackAt(index, refreshed)
+                    ctrl.replaceMediaItem(index, toMediaItem(refreshed, forceAudioOnly = !_uiState.value.isVideoModeActive))
+                    if (livePos > 500L) {
+                        ctrl.seekTo(index, livePos)
+                    }
+                    ctrl.prepare()
+                    if (shouldPlay) {
+                        ctrl.volume = targetEffectiveVolume()
+                        ctrl.play()
+                    }
+                    _uiState.value = _uiState.value.copy(playbackError = null, requiresGoogleSignIn = false)
+                }
+            } catch (e: CancellationException) {
+                throw e
             }
         }
     }
@@ -1308,6 +1630,9 @@ class PlaybackManager(
         healthyProgressResetDoneForActive = false
         consecutiveFailureCount = 0
         stallRecoveryCount = 0
+        onlineErrorRecoveryAttempts = 0
+        prematureEndRecoveryCount = 0
+        userExplicitlyPaused = false
         val initialWorkingQueue = queue.map { item ->
             if (item.isUnresolvedRemoteUri) {
                 streamingFastPeek?.invoke(item)?.takeIf { !it.isUnresolvedRemoteUri } ?: item
@@ -1604,6 +1929,7 @@ class PlaybackManager(
             val ctrl = controller
             if (remaining.isEmpty()) {
                 cancelInFlightTrackWork("track_removed")
+                userExplicitlyPaused = true
                 ctrl?.stop()
                 ctrl?.clearMediaItems()
                 _positionMs.value = 0L
@@ -1748,6 +2074,7 @@ class PlaybackManager(
         val ctrl = controller ?: return
         val fadeMs = prefs.fadeOnPlayPauseSkipMs.coerceIn(0, 1000).toLong()
         if (ctrl.isPlaying) {
+            userExplicitlyPaused = true
             if (fadeMs > 0L) {
                 animateControllerVolume(from = ctrl.volume, to = 0f, durationMs = fadeMs) {
                     ctrl.pause()
@@ -1757,13 +2084,27 @@ class PlaybackManager(
                 ctrl.pause()
             }
         } else {
+            userExplicitlyPaused = false
             val state = _uiState.value
             val cur = state.currentTrack
+            val hasResolver = streamingResultResolver != null || streamingUriResolver != null
             if (cur != null && cur.isUnresolvedRemoteUri && ctrl.playbackState == Player.STATE_IDLE) {
                 setQueueAndPlay(
                     state.queue.ifEmpty { listOf(cur) },
                     state.currentIndex.coerceAtLeast(0),
                     state.shuffleEnabled
+                )
+            } else if (cur != null &&
+                hasResolver &&
+                cur.uri.startsWith("http") &&
+                InnerTubeClient.isStreamUrlExpired(cur.uri)
+            ) {
+                refreshActiveTrackPreservingPosition(
+                    ctrl = ctrl,
+                    index = state.currentIndex.coerceAtLeast(0),
+                    track = cur,
+                    resumePosMs = ctrl.currentPosition.coerceAtLeast(0L),
+                    resumePlayback = true
                 )
             } else {
                 if (ctrl.playbackState == Player.STATE_IDLE) ctrl.prepare()
@@ -1821,6 +2162,9 @@ class PlaybackManager(
 
     private fun seekToQueueIndexSafely(ctrl: MediaController, targetIndex: Int) {
         cancelInFlightTrackWork("skip_to_index")
+        userExplicitlyPaused = false
+        onlineErrorRecoveryAttempts = 0
+        prematureEndRecoveryCount = 0
         val rawTarget = _uiState.value.queue.getOrNull(targetIndex)
         rawTarget?.let { extractVideoId(it) }?.let { onCancelPrewarmForVideo?.invoke(it) }
         val fastHit = if (rawTarget != null && rawTarget.isUnresolvedRemoteUri) {
@@ -2460,6 +2804,7 @@ class PlaybackManager(
                     }
                 }
             }
+            userExplicitlyPaused = true
             controller?.pause()
             sleepFadeMultiplier = 1f
             controller?.volume = targetEffectiveVolume()
@@ -2709,6 +3054,30 @@ class PlaybackManager(
                     if (dur > 0 && dur != _uiState.value.durationMs) {
                         _uiState.value = _uiState.value.copy(durationMs = dur)
                     }
+                    // Proactively refresh expiring signed audio URLs before the CDN returns 403 mid-song.
+                    if (activeTrack != null &&
+                        !_uiState.value.isVideoModeActive &&
+                        !activeTrack.isUnresolvedRemoteUri &&
+                        activeTrack.uri.startsWith("http") &&
+                        (streamingResultResolver != null || streamingUriResolver != null) &&
+                        !isResolvingActiveTrack &&
+                        proactiveRefreshJob?.isActive != true &&
+                        activeRetryJob?.isActive != true &&
+                        isProactiveRefreshDue(
+                            trackId = activeTrack.id,
+                            streamUrl = activeTrack.uri,
+                            lastRefreshTrackId = lastProactiveRefreshTrackId,
+                            lastRefreshAtMs = lastProactiveRefreshAtMs
+                        )
+                    ) {
+                        refreshActiveTrackPreservingPosition(
+                            ctrl = ctrl,
+                            index = _uiState.value.currentIndex.coerceAtLeast(0),
+                            track = activeTrack,
+                            resumePosMs = pos,
+                            resumePlayback = true
+                        )
+                    }
                     // Smooth crossfade-out near end of track when enabled; otherwise self-heal
                     // volume if a prior fade or lead-in left controller volume silenced.
                     val cfMs = prefs.crossfadeSeconds * 1000L
@@ -2745,6 +3114,7 @@ class PlaybackManager(
                         override fun onCallStateChanged(state: Int) {
                             if (prefs.pauseOnPhoneCall && state != TelephonyManager.CALL_STATE_IDLE) {
                                 if (controller?.isPlaying == true) {
+                                    userExplicitlyPaused = true
                                     controller?.pause()
                                     logger.log("Playback", "Paused playback due to incoming/active phone call")
                                 }
@@ -2762,5 +3132,44 @@ class PlaybackManager(
         internal const val DEFAULT_COOLDOWN_TTL_MS = 120_000L
         internal const val MIN_COOLDOWN_TTL_MS = 60_000L
         internal const val MAX_COOLDOWN_TTL_MS = 300_000L
+        internal const val MAX_ONLINE_RECOVERY_ATTEMPTS = 5
+        internal const val MAX_WATCHDOG_REFRESH_ATTEMPTS = 4
+        internal const val MAX_PREMATURE_END_RECOVERIES = 2
+        internal const val PROACTIVE_REFRESH_COOLDOWN_MS = 30_000L
+        internal const val PROACTIVE_REFRESH_MARGIN_MS = 120_000L
+
+        internal fun shouldAutoAdvanceOnPlaybackError(isRemoteTrack: Boolean): Boolean = !isRemoteTrack
+
+        internal fun shouldResumeAfterRecovery(
+            userExplicitlyPaused: Boolean,
+            sameTrack: Boolean,
+            isPlaying: Boolean
+        ): Boolean = !userExplicitlyPaused && sameTrack && !isPlaying
+
+        internal fun isPrematureRemoteEnd(
+            isRemote: Boolean,
+            currentPositionMs: Long,
+            expectedDurationMs: Long
+        ): Boolean =
+            isRemote &&
+                expectedDurationMs >= 30_000L &&
+                currentPositionMs in 1_000L until (expectedDurationMs - 6_000L)
+
+        internal fun isProactiveRefreshDue(
+            trackId: String,
+            streamUrl: String,
+            lastRefreshTrackId: String?,
+            lastRefreshAtMs: Long,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (lastRefreshTrackId == trackId && (nowMs - lastRefreshAtMs) < PROACTIVE_REFRESH_COOLDOWN_MS) {
+                return false
+            }
+            return InnerTubeClient.isStreamUrlExpired(
+                url = streamUrl,
+                marginMs = PROACTIVE_REFRESH_MARGIN_MS,
+                nowMs = nowMs
+            )
+        }
     }
 }

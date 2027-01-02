@@ -141,8 +141,8 @@ class ArtSongPlaybackService : MediaLibraryService() {
             .setBufferDurationsMs(
                 /* minBufferMs = */ 60_000,
                 /* maxBufferMs = */ 180_000,
-                /* bufferForPlaybackMs = */ 200,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_500
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
             )
             .setBackBuffer(/* backBufferDurationMs = */ 30_000, /* retainBackBufferFromKeyframe = */ true)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -181,7 +181,7 @@ class ArtSongPlaybackService : MediaLibraryService() {
 
         // Classify into 3 buckets: retry TRANSIENT with jittered exponential backoff (respecting Retry-After);
         // fail fast on STALE_AUTH (401/403) and PERMANENT (404/410/451/parser/codec) so PlaybackManager handles URL refresh or cooldown.
-        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
+        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(6) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 val cause = loadErrorInfo.exception
                 if (cause is ParserException || cause is FileNotFoundException) {
@@ -195,7 +195,7 @@ class ArtSongPlaybackService : MediaLibraryService() {
                     PlaybackErrorBucket.TRANSIENT -> RetryPolicy.computeBackoffDelayMs(
                         attempt = loadErrorInfo.errorCount,
                         baseDelayMs = 350L,
-                        maxDelayMs = 4_000L,
+                        maxDelayMs = 6_000L,
                         retryAfterMs = classification.retryAfterMs
                     )
                     PlaybackErrorBucket.STALE_AUTH,

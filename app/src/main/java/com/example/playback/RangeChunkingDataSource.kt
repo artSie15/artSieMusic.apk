@@ -182,7 +182,7 @@ class RangeChunkingDataSource(
             val nextLen = try {
                 openChunkWithRetry()
             } catch (e: DataSourceException) {
-                if (chunkIndex > 0 && e.reason == DataSourceException.POSITION_OUT_OF_RANGE) {
+                if (shouldTreat416AsEof(chunkIndex, e.reason, currentPosition, knownTotalLength)) {
                     return C.RESULT_END_OF_INPUT
                 }
                 throw e
@@ -261,7 +261,7 @@ class RangeChunkingDataSource(
         val delayMs = RetryPolicy.computeBackoffDelayMs(
             attempt = attempt,
             baseDelayMs = 250L,
-            maxDelayMs = 3_000L,
+            maxDelayMs = 4_000L,
             retryAfterMs = classification.retryAfterMs
         )
         try {
@@ -301,7 +301,20 @@ class RangeChunkingDataSource(
     companion object {
         const val DEFAULT_INITIAL_CHUNK_BYTES = 512L * 1024L
         const val DEFAULT_CHUNK_BYTES = 1024L * 1024L
-        const val DEFAULT_MAX_CHUNK_RETRIES = 4
+        const val DEFAULT_MAX_CHUNK_RETRIES = 6
+
+        internal fun shouldTreat416AsEof(
+            chunkIndex: Int,
+            reason: Int,
+            currentPosition: Long,
+            knownTotalLength: Long
+        ): Boolean {
+            if (chunkIndex <= 0 || reason != DataSourceException.POSITION_OUT_OF_RANGE) return false
+            if (knownTotalLength != C.LENGTH_UNSET.toLong() && currentPosition < knownTotalLength) {
+                return false
+            }
+            return true
+        }
 
         internal fun isQueryRangeRequest(uri: Uri): Boolean {
             if (uri.getQueryParameter("range") != null) return true

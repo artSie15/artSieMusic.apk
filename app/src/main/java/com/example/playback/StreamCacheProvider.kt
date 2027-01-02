@@ -524,11 +524,31 @@ class StreamCacheProvider(
             }.onFailure { lastError = it }.getOrDefault(false)
         }
 
-        if (tryProbe(origin, useQueryRange = false)) return Result.success(Unit)
-        if (InnerTubeClient.isGoogleVideoPlaybackUrl(streamUrl)) {
-            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = false)) return Result.success(Unit)
-            if (tryProbe(origin, useQueryRange = true)) return Result.success(Unit)
-            if (origin != null && tryProbe(targetOrigin = null, useQueryRange = true)) return Result.success(Unit)
+        val attempts = buildList {
+            if (registered?.preferQueryRange == true) {
+                add(origin to true)
+                if (origin != null) add(null to true)
+                add(origin to false)
+                if (origin != null) add(null to false)
+            } else {
+                add(origin to false)
+                if (InnerTubeClient.isGoogleVideoPlaybackUrl(streamUrl)) {
+                    if (origin != null) add(null to false)
+                    add(origin to true)
+                    if (origin != null) add(null to true)
+                }
+            }
+        }
+        for ((attemptOrigin, useQueryRange) in attempts) {
+            if (tryProbe(attemptOrigin, useQueryRange = useQueryRange)) {
+                StreamRequestHeadersRegistry.register(
+                    url = streamUrl,
+                    userAgent = ua,
+                    originUrl = attemptOrigin,
+                    preferQueryRange = useQueryRange
+                )
+                return Result.success(Unit)
+            }
         }
         return Result.failure(lastError ?: java.io.IOException("Stream probe failed"))
     }
@@ -945,6 +965,9 @@ class StreamCacheProvider(
             if (!origin.isNullOrBlank()) {
                 patchedBuilder.header("Origin", origin)
                 patchedBuilder.header("Referer", "$origin/")
+            } else {
+                patchedBuilder.removeHeader("Origin")
+                patchedBuilder.removeHeader("Referer")
             }
             if (registered?.preferQueryRange == true) {
                 val rangeHeader = request.header("Range")?.trim()

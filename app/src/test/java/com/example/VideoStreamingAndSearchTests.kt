@@ -620,4 +620,92 @@ class VideoStreamingAndSearchTests {
             com.example.data.remote.InnerTubeClient.selectCompanionAudioForHeight(audioPool, "webm", 1080)?.id
         )
     }
+
+    @Test
+    fun streamRequestHeadersRegistryCanonicalLookupMatchesVolatileParams() {
+        StreamRequestHeadersRegistry.clear()
+        val baseUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&id=abc123&itag=251"
+        val rewrittenUrl = "$baseUrl&range=0-1023&rn=2&rbuf=1500&alr=yes"
+
+        StreamRequestHeadersRegistry.register(
+            url = baseUrl,
+            userAgent = "UA-AndroidVR/1.0",
+            originUrl = null,
+            preferQueryRange = true
+        )
+
+        val lookedUp = StreamRequestHeadersRegistry.lookup(rewrittenUrl)
+        assertNotNull(lookedUp)
+        assertEquals("UA-AndroidVR/1.0", lookedUp?.userAgent)
+        assertNull(lookedUp?.originUrl)
+        assertTrue(lookedUp?.preferQueryRange == true)
+
+        // Updating via ranged variant must update the base URL lookup too (no stale entry)
+        StreamRequestHeadersRegistry.register(
+            url = "$baseUrl&range=0-511",
+            userAgent = "UA-IOS/2.0",
+            originUrl = "https://www.youtube.com",
+            preferQueryRange = false
+        )
+        val updated = StreamRequestHeadersRegistry.lookup(baseUrl)
+        assertEquals("UA-IOS/2.0", updated?.userAgent)
+        assertEquals("https://www.youtube.com", updated?.originUrl)
+        assertFalse(updated?.preferQueryRange == true)
+
+        // Different id stays distinct
+        assertNull(
+            StreamRequestHeadersRegistry.lookup(
+                "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&id=other&itag=251"
+            )
+        )
+        StreamRequestHeadersRegistry.clear()
+    }
+
+    @Test
+    fun applyStreamRequestHeadersRewritesQueryRangeAndStripsBlockedOrigin() {
+        StreamRequestHeadersRegistry.clear()
+        val url = "https://rr1---sn-test.googlevideo.com/videoplayback?expire=9999999999&id=xyz&clen=50000"
+        StreamRequestHeadersRegistry.register(
+            url = url,
+            userAgent = "UA-Clean/1.0",
+            originUrl = null,
+            preferQueryRange = true
+        )
+
+        val rawRequest = okhttp3.Request.Builder()
+            .url(url)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .header("Range", "bytes=0-1023")
+            .get()
+            .build()
+
+        val patched = com.example.playback.StreamCacheProvider.applyStreamRequestHeaders(rawRequest)
+        assertEquals("UA-Clean/1.0", patched.header("User-Agent"))
+        assertNull(patched.header("Origin"))
+        assertNull(patched.header("Referer"))
+        assertNull(patched.header("Range"))
+        assertEquals("0-1023", patched.url.queryParameter("range"))
+
+        StreamRequestHeadersRegistry.clear()
+    }
+
+    @Test
+    fun streamUrlExpiryAndNParamHelpersWorkAccurately() {
+        val nowMs = 1_700_000_000_000L
+        val expiredUrl = "https://rr1.googlevideo.com/videoplayback?expire=${(nowMs / 1000L) - 10}&id=1"
+        val nearExpiryUrl = "https://rr1.googlevideo.com/videoplayback?expire=${(nowMs / 1000L) + 30}&id=2"
+        val validUrl = "https://rr1.googlevideo.com/videoplayback?expire=${(nowMs / 1000L) + 3600}&id=3&n=abcDEF"
+        val noExpiryUrl = "https://cdn.example.com/audio.mp3"
+
+        assertTrue(com.example.data.remote.InnerTubeClient.isStreamUrlExpired(expiredUrl, marginMs = 60_000L, nowMs = nowMs))
+        assertTrue(com.example.data.remote.InnerTubeClient.isStreamUrlExpired(nearExpiryUrl, marginMs = 60_000L, nowMs = nowMs))
+        assertFalse(com.example.data.remote.InnerTubeClient.isStreamUrlExpired(validUrl, marginMs = 60_000L, nowMs = nowMs))
+        assertFalse(com.example.data.remote.InnerTubeClient.isStreamUrlExpired(noExpiryUrl, marginMs = 60_000L, nowMs = nowMs))
+        assertFalse(com.example.data.remote.InnerTubeClient.isStreamUrlExpired("file:///tmp/a.mp3", nowMs = nowMs))
+
+        assertTrue(com.example.data.remote.InnerTubeClient.hasNParam(validUrl))
+        assertTrue(com.example.data.remote.InnerTubeClient.hasNParam("https://manifest.googlevideo.com/api/manifest/hls_variant/n/xyz123/file/index.m3u8"))
+        assertFalse(com.example.data.remote.InnerTubeClient.hasNParam(expiredUrl))
+    }
 }

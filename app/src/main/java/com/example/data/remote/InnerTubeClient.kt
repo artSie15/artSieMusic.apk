@@ -1082,8 +1082,30 @@ class InnerTubeClient(
                 "WEB_REMIX",
                 "WEB"
             )
-            isSignedIn -> listOf("ANDROID_VR", "IOS", "ANDROID", "TVHTML5", "WEB_REMIX", "MWEB", "WEB")
-            else -> listOf("ANDROID_VR", "IOS", "ANDROID", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "TVHTML5", "MWEB", "WEB_REMIX", "WEB")
+            isSignedIn -> listOf(
+                "ANDROID_VR",
+                "IOS",
+                "ANDROID",
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "WEB_EMBEDDED_PLAYER",
+                "TVHTML5",
+                "WEB_REMIX",
+                "MWEB",
+                "WEB",
+                "ANDROID_TESTSUITE"
+            )
+            else -> listOf(
+                "ANDROID_VR",
+                "IOS",
+                "ANDROID",
+                "ANDROID_TESTSUITE",
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "WEB_EMBEDDED_PLAYER",
+                "TVHTML5",
+                "MWEB",
+                "WEB_REMIX",
+                "WEB"
+            )
         }
 
         val cooldownMap = if (preferVideo) videoClientCooldownUntilMs else clientCooldownUntilMs
@@ -2277,16 +2299,26 @@ class InnerTubeClient(
     ): List<DownloadFormatOption> = coroutineScope {
         val winner = CompletableDeferred<List<DownloadFormatOption>>()
         val jobs = buildList {
-            PIPED_INSTANCES.forEach { base ->
+            pipedHealthTracker.filterHealthy(PIPED_INSTANCES).forEach { base ->
                 add(launch(Dispatchers.IO) {
                     val list = fetchPipedDownloadFormats(base, videoId, trackDurationMs)
-                    if (list.isNotEmpty()) winner.complete(list)
+                    if (list.isNotEmpty()) {
+                        pipedHealthTracker.markSuccess(base)
+                        winner.complete(list)
+                    } else {
+                        pipedHealthTracker.markFailure(base)
+                    }
                 })
             }
-            INVIDIOUS_INSTANCES.forEach { base ->
+            invidiousHealthTracker.filterHealthy(INVIDIOUS_INSTANCES).forEach { base ->
                 add(launch(Dispatchers.IO) {
                     val list = fetchInvidiousDownloadFormats(base, videoId, trackDurationMs)
-                    if (list.isNotEmpty()) winner.complete(list)
+                    if (list.isNotEmpty()) {
+                        invidiousHealthTracker.markSuccess(base)
+                        winner.complete(list)
+                    } else {
+                        invidiousHealthTracker.markFailure(base)
+                    }
                 })
             }
         }
@@ -3087,26 +3119,46 @@ class InnerTubeClient(
             val rawUrl = fmt["url"]?.jsonPrimitive?.contentOrNull
             val rawCipher = fmt["signatureCipher"]?.jsonPrimitive?.contentOrNull
                 ?: fmt["cipher"]?.jsonPrimitive?.contentOrNull
+            val skippedBootstrap = isNativeDirectClient && rawCipher.isNullOrBlank()
             var resolvedUrl = cipherSolver.decipherFormatUrl(
                 rawUrl = rawUrl,
                 rawCipher = rawCipher,
                 sampleVideoId = videoId,
                 cookieHeader = cookieHeader,
-                allowSlowBootstrap = !isNativeDirectClient || !rawCipher.isNullOrBlank()
+                allowSlowBootstrap = !skippedBootstrap
             ) ?: continue
             if (!resolvedUrl.startsWith("https://") || resolvedUrl in excludedUrls) continue
             if (!poToken.isNullOrBlank() && !resolvedUrl.contains("pot=")) {
                 resolvedUrl = YouTubeCipherSolver.replaceQueryParam(resolvedUrl, "pot", poToken)
             }
-            if (verifyOrSeed(resolvedUrl)) {
+            var verifiedUrl: String? = if (verifyOrSeed(resolvedUrl)) resolvedUrl else null
+            if (verifiedUrl == null && skippedBootstrap && hasNParam(resolvedUrl)) {
+                var retriedUrl = cipherSolver.transformNParamInUrl(
+                    url = resolvedUrl,
+                    sampleVideoId = videoId,
+                    cookieHeader = cookieHeader,
+                    allowSlowBootstrap = true
+                )
+                if (!poToken.isNullOrBlank() && !retriedUrl.contains("pot=")) {
+                    retriedUrl = YouTubeCipherSolver.replaceQueryParam(retriedUrl, "pot", poToken)
+                }
+                if (retriedUrl != resolvedUrl &&
+                    retriedUrl.startsWith("https://") &&
+                    retriedUrl !in excludedUrls &&
+                    verifyOrSeed(retriedUrl)
+                ) {
+                    verifiedUrl = retriedUrl
+                }
+            }
+            if (verifiedUrl != null) {
                 val mime = fmt["mimeType"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val bitrateKbps = ((fmt["bitrate"]?.jsonPrimitive?.intOrNull ?: 128_000) / 1000).coerceAtLeast(64)
                 val codec = AudioCodec.fromExtensionOrMime(mime)
                 return ResolvedAudioStream(
-                    url = resolvedUrl,
+                    url = verifiedUrl,
                     codec = if (codec == AudioCodec.UNKNOWN) AudioCodec.M4A else codec,
                     bitrateKbps = bitrateKbps,
-                    expiresAtMs = computeStreamExpiresAtMs(resolvedUrl, 45 * 60_000L),
+                    expiresAtMs = computeStreamExpiresAtMs(verifiedUrl, 45 * 60_000L),
                     clientUsed = clientTag
                 )
             }
@@ -3122,12 +3174,28 @@ class InnerTubeClient(
                 cookieHeader = cookieHeader,
                 allowSlowBootstrap = !isNativeDirectClient
             )
-            if (finalHls !in excludedUrls && verifyOrSeed(finalHls)) {
+            var verifiedHls: String? = if (finalHls !in excludedUrls && verifyOrSeed(finalHls)) finalHls else null
+            if (verifiedHls == null && isNativeDirectClient && hasNParam(finalHls)) {
+                val retriedHls = cipherSolver.transformNParamInUrl(
+                    url = hls,
+                    sampleVideoId = videoId,
+                    cookieHeader = cookieHeader,
+                    allowSlowBootstrap = true
+                )
+                if (retriedHls != finalHls &&
+                    retriedHls.startsWith("https://") &&
+                    retriedHls !in excludedUrls &&
+                    verifyOrSeed(retriedHls)
+                ) {
+                    verifiedHls = retriedHls
+                }
+            }
+            if (verifiedHls != null) {
                 return ResolvedAudioStream(
-                    url = finalHls,
+                    url = verifiedHls,
                     codec = AudioCodec.HLS,
                     bitrateKbps = 192,
-                    expiresAtMs = computeStreamExpiresAtMs(finalHls, 30 * 60_000L),
+                    expiresAtMs = computeStreamExpiresAtMs(verifiedHls, 30 * 60_000L),
                     clientUsed = hlsTag
                 )
             }
@@ -3304,8 +3372,14 @@ class InnerTubeClient(
         originUrl: String? = null
     ): Boolean {
         return runCatching {
-            val effectiveUa = userAgentForStreamUrl(url).ifBlank { userAgent }
-            val effectiveOrigin = originForStreamUrl(url) ?: originUrl
+            val registered = StreamRequestHeadersRegistry.lookup(url)
+            val effectiveUa = registered?.userAgent?.ifBlank { null }
+                ?: userAgentForStreamUrl(url).ifBlank { userAgent }
+            val effectiveOrigin = if (registered != null) {
+                registered.originUrl
+            } else {
+                originForStreamUrl(url) ?: originUrl
+            }
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", effectiveUa)
@@ -3328,11 +3402,78 @@ class InnerTubeClient(
         originUrl: String? = null,
         hlsDepth: Int = 0
     ): Boolean {
-        return runCatching {
-            val effectiveUa = userAgentForStreamUrl(url).ifBlank { userAgent }
-            val effectiveOrigin = originForStreamUrl(url) ?: originUrl
-            val isHls = isHlsStreamUrl(url)
+        val registered = StreamRequestHeadersRegistry.lookup(url)
+        val effectiveUa = registered?.userAgent?.ifBlank { null }
+            ?: userAgentForStreamUrl(url).ifBlank { userAgent }
+        val effectiveOrigin = if (registered != null) {
+            registered.originUrl
+        } else {
+            originForStreamUrl(url) ?: originUrl
+        }
+        val isHls = isHlsStreamUrl(url)
 
+        if (!isHls) {
+            val attempts = buildList {
+                if (registered?.preferQueryRange == true) {
+                    add(effectiveOrigin to true)
+                    if (effectiveOrigin != null) add(null to true)
+                    add(effectiveOrigin to false)
+                    if (effectiveOrigin != null) add(null to false)
+                } else {
+                    add(effectiveOrigin to false)
+                    if (isGoogleVideoPlaybackUrl(url)) {
+                        if (effectiveOrigin != null) add(null to false)
+                        add(effectiveOrigin to true)
+                        if (effectiveOrigin != null) add(null to true)
+                    }
+                }
+            }
+            for ((attemptOrigin, useQueryRange) in attempts) {
+                val ok = runCatching {
+                    val targetUrl = if (useQueryRange) {
+                        YouTubeCipherSolver.replaceQueryParam(url, "range", "0-1023")
+                    } else {
+                        url
+                    }
+                    val reqBuilder = Request.Builder()
+                        .url(targetUrl)
+                        .header("User-Agent", effectiveUa)
+                        .header("Accept", "*/*")
+                        .header("Accept-Encoding", "identity")
+                        .get()
+                    if (!attemptOrigin.isNullOrBlank()) {
+                        reqBuilder.header("Origin", attemptOrigin)
+                        reqBuilder.header("Referer", "$attemptOrigin/")
+                    }
+                    if (!useQueryRange) {
+                        reqBuilder.header("Range", "bytes=0-1023")
+                    }
+                    probeHttp.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code !in 200..299) return@use false
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        if (contentType.startsWith("text/html") ||
+                            contentType.startsWith("application/json") ||
+                            contentType.startsWith("text/plain")
+                        ) {
+                            return@use false
+                        }
+                        (resp.body?.byteStream()?.read() ?: -1) != -1
+                    }
+                }.getOrDefault(false)
+                if (ok) {
+                    StreamRequestHeadersRegistry.register(
+                        url = url,
+                        userAgent = effectiveUa,
+                        originUrl = attemptOrigin,
+                        preferQueryRange = useQueryRange
+                    )
+                    return true
+                }
+            }
+            return false
+        }
+
+        return runCatching {
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", effectiveUa)
@@ -3341,39 +3482,39 @@ class InnerTubeClient(
                 reqBuilder.header("Origin", effectiveOrigin)
                 reqBuilder.header("Referer", "$effectiveOrigin/")
             }
-            if (!isHls) {
-                reqBuilder.header("Range", "bytes=0-1023")
-            }
 
             probeHttp.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.code !in 200..299) return@use false
                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                 if (contentType.startsWith("text/html")) return@use false
 
-                if (!isHls) {
-                    val firstByte = resp.body?.byteStream()?.read() ?: -1
-                    return@use firstByte != -1
-                }
-
                 // For HLS manifests, verify the playlist is valid #EXTM3U AND its child variant/segment returns 200..299!
                 val manifestText = resp.body?.string().orEmpty()
                 if (!manifestText.trimStart().startsWith("#EXTM3U")) return@use false
                 val childTarget = extractFirstHlsTargetUrl(url, manifestText) ?: return@use false
+                val childReg = StreamRequestHeadersRegistry.lookup(childTarget.url)
+                val childUa = childReg?.userAgent?.ifBlank { null }
+                    ?: userAgentForStreamUrl(childTarget.url)
+                val childOrigin = if (childReg != null) {
+                    childReg.originUrl
+                } else {
+                    originForStreamUrl(childTarget.url) ?: effectiveOrigin
+                }
                 if (hlsDepth < 2 && childTarget.isPlaylist) {
                     return@use verifyStreamAccessible(
                         url = childTarget.url,
-                        userAgent = userAgentForStreamUrl(childTarget.url),
-                        originUrl = originForStreamUrl(childTarget.url) ?: effectiveOrigin,
+                        userAgent = childUa,
+                        originUrl = childOrigin,
                         hlsDepth = hlsDepth + 1
                     )
                 }
 
                 val segReq = Request.Builder()
                     .url(childTarget.url)
-                    .header("User-Agent", userAgentForStreamUrl(childTarget.url))
+                    .header("User-Agent", childUa)
                     .header("Range", "bytes=0-1023")
                     .get()
-                (originForStreamUrl(childTarget.url) ?: effectiveOrigin)?.let { segOrigin ->
+                childOrigin?.let { segOrigin ->
                     segReq.header("Origin", segOrigin)
                     segReq.header("Referer", "$segOrigin/")
                 }
@@ -3768,36 +3909,39 @@ class InnerTubeClient(
                 if (!resp.isSuccessful) return@use null
                 val obj = JSONObject(resp.body?.string().orEmpty())
                 val audioStreams = obj.optJSONArray("audioStreams") ?: JSONArray()
-                var bestUrl: String? = null
-                var bestBr = 0
-                var bestMime = ""
+                val candidates = mutableListOf<Triple<String, Int, String>>()
                 for (i in 0 until audioStreams.length()) {
                     val s = audioStreams.optJSONObject(i) ?: continue
                     val url = s.optString("url")
                     val br = s.optInt("bitrate", 0)
-                    if (url.startsWith("https://") && url !in excludedUrls && br >= bestBr) {
-                        bestUrl = url
-                        bestBr = br
-                        bestMime = s.optString("mimeType", "audio/mp4")
+                    if (url.startsWith("https://") && url !in excludedUrls) {
+                        candidates.add(Triple(url, br, s.optString("mimeType", "audio/mp4")))
                     }
                 }
-                val finalUrl = bestUrl ?: obj.optString("hls").takeIf { it.startsWith("https://") && it !in excludedUrls }
-                finalUrl?.takeIf {
-                    streamOpeningSeeder?.invoke(videoId, it) ?: verifyStreamAccessible(it, USER_AGENT_WEB)
-                }?.let {
-                    val resolvedCodec = if (isHlsStreamUrl(it)) {
-                        AudioCodec.HLS
-                    } else {
-                        AudioCodec.fromExtensionOrMime(bestMime).takeIf { c -> c != AudioCodec.UNKNOWN } ?: AudioCodec.M4A
-                    }
-                    ResolvedAudioStream(
-                        url = it,
-                        codec = resolvedCodec,
-                        bitrateKbps = (bestBr / 1000).coerceAtLeast(128),
-                        expiresAtMs = computeStreamExpiresAtMs(it, 45 * 60_000L),
-                        clientUsed = "Piped"
-                    )
+                val orderedCandidates = candidates.sortedByDescending { it.second }.take(4).toMutableList()
+                val hlsUrl = obj.optString("hls").takeIf { it.startsWith("https://") && it !in excludedUrls }
+                if (hlsUrl != null && orderedCandidates.none { it.first == hlsUrl }) {
+                    orderedCandidates.add(Triple(hlsUrl, 192_000, "application/x-mpegURL"))
                 }
+                for ((url, br, mime) in orderedCandidates) {
+                    StreamRequestHeadersRegistry.register(url, USER_AGENT_WEB, null)
+                    val ok = streamOpeningSeeder?.invoke(videoId, url) ?: verifyStreamAccessible(url, USER_AGENT_WEB)
+                    if (ok) {
+                        val resolvedCodec = if (isHlsStreamUrl(url)) {
+                            AudioCodec.HLS
+                        } else {
+                            AudioCodec.fromExtensionOrMime(mime).takeIf { c -> c != AudioCodec.UNKNOWN } ?: AudioCodec.M4A
+                        }
+                        return@use ResolvedAudioStream(
+                            url = url,
+                            codec = resolvedCodec,
+                            bitrateKbps = (br / 1000).coerceAtLeast(128),
+                            expiresAtMs = computeStreamExpiresAtMs(url, 45 * 60_000L),
+                            clientUsed = "Piped"
+                        )
+                    }
+                }
+                null
             }
         }.getOrNull()
     }
@@ -3817,31 +3961,30 @@ class InnerTubeClient(
                 if (!resp.isSuccessful) return@use null
                 val obj = JSONObject(resp.body?.string().orEmpty())
                 val adaptive = obj.optJSONArray("adaptiveFormats") ?: JSONArray()
-                var bestUrl: String? = null
-                var bestBr = 0
-                var bestType = ""
+                val candidates = mutableListOf<Triple<String, Int, String>>()
                 for (i in 0 until adaptive.length()) {
                     val f = adaptive.optJSONObject(i) ?: continue
                     val type = f.optString("type")
                     val url = f.optString("url")
                     val br = f.optString("bitrate").toIntOrNull() ?: 0
-                    if (type.startsWith("audio/") && url.startsWith("https://") && url !in excludedUrls && br >= bestBr) {
-                        bestUrl = url
-                        bestBr = br
-                        bestType = type
+                    if (type.startsWith("audio/") && url.startsWith("https://") && url !in excludedUrls) {
+                        candidates.add(Triple(url, br, type))
                     }
                 }
-                bestUrl?.takeIf {
-                    streamOpeningSeeder?.invoke(videoId, it) ?: verifyStreamAccessible(it, USER_AGENT_WEB)
-                }?.let {
-                    ResolvedAudioStream(
-                        url = it,
-                        codec = AudioCodec.fromExtensionOrMime(bestType).takeIf { c -> c != AudioCodec.UNKNOWN } ?: AudioCodec.M4A,
-                        bitrateKbps = (bestBr / 1000).coerceAtLeast(128),
-                        expiresAtMs = computeStreamExpiresAtMs(it, 45 * 60_000L),
-                        clientUsed = "Invidious"
-                    )
+                for ((url, br, type) in candidates.sortedByDescending { it.second }.take(4)) {
+                    StreamRequestHeadersRegistry.register(url, USER_AGENT_WEB, null)
+                    val ok = streamOpeningSeeder?.invoke(videoId, url) ?: verifyStreamAccessible(url, USER_AGENT_WEB)
+                    if (ok) {
+                        return@use ResolvedAudioStream(
+                            url = url,
+                            codec = AudioCodec.fromExtensionOrMime(type).takeIf { c -> c != AudioCodec.UNKNOWN } ?: AudioCodec.M4A,
+                            bitrateKbps = (br / 1000).coerceAtLeast(128),
+                            expiresAtMs = computeStreamExpiresAtMs(url, 45 * 60_000L),
+                            clientUsed = "Invidious"
+                        )
+                    }
                 }
+                null
             }
         }.getOrNull()
     }
@@ -4064,6 +4207,21 @@ class InnerTubeClient(
         private const val HEDGED_REQUEST_DELAY_MS = 120L
         private const val REMAINING_PROFILE_STAGGER_MS = 180L
         private val EXPIRE_PARAM_REGEX = Regex("""(?:[?&]expire=|/expire/)(\d{9,12})""")
+
+        private val N_PARAM_REGEX = Regex("""(?:[?&]n=|/n/)""")
+
+        internal fun hasNParam(url: String): Boolean = N_PARAM_REGEX.containsMatchIn(url)
+
+        internal fun isStreamUrlExpired(
+            url: String,
+            marginMs: Long = 60_000L,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+            val expireSec = EXPIRE_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?: return false
+            return (expireSec * 1000L) - marginMs <= nowMs
+        }
 
         internal fun computeStreamExpiresAtMs(
             url: String,

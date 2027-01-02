@@ -16,6 +16,7 @@ import com.example.data.model.Track
 import com.example.data.model.VideoQualityOption
 import com.example.data.remote.InnerTubeClient
 import com.example.data.remote.ResolvedAudioStream
+import com.example.data.remote.StreamRequestHeadersRegistry
 import com.example.playback.DiagnosticLogger
 import com.example.playback.PlaybackEventLogger
 import com.example.playback.StreamCacheProvider
@@ -588,6 +589,17 @@ class YouTubeMusicRepository(
             uri.startsWith("content://")
     }
 
+    private fun isRemoteUrlExpiredOrFailed(videoId: String?, url: String): Boolean {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+        if (InnerTubeClient.isStreamUrlExpired(url)) return true
+        val failedUrls = videoId?.let { failedUrlsByVideoId[it]?.activeKeys() }.orEmpty()
+        if (failedUrls.isEmpty()) return false
+        val canonical = StreamRequestHeadersRegistry.canonicalizeStreamUrl(url)
+        return url in failedUrls || failedUrls.any {
+            StreamRequestHeadersRegistry.canonicalizeStreamUrl(it) == canonical
+        }
+    }
+
     private fun applyResolvedAudioToTrack(track: Track, resolved: ResolvedAudioStream): Track {
         val vid = extractVideoId(track)
         val cachedVideo = vid?.let { videoStreamCache[it] }
@@ -665,22 +677,30 @@ class YouTubeMusicRepository(
     }
 
     fun peekCachedTrack(track: Track): Track? {
-        val vid = extractVideoId(track) ?: return if (isTrackPlayableDirectly(track)) track else null
+        val vid = extractVideoId(track) ?: return if (
+            isTrackPlayableDirectly(track) && !isRemoteUrlExpiredOrFailed(null, track.uri)
+        ) track else null
         val cached = streamCache[vid]
-        if (cached != null && System.currentTimeMillis() < cached.expiresAtMs - 60_000L) {
+        if (cached != null &&
+            System.currentTimeMillis() < cached.expiresAtMs - 60_000L &&
+            !isRemoteUrlExpiredOrFailed(vid, cached.url)
+        ) {
             return applyResolvedAudioToTrack(track, cached)
         }
         if (streamCacheProvider?.isDeviceOffline() == true) {
             offlineCachedTrackFallback(track, vid)?.let { return it }
         }
-        return if (isTrackPlayableDirectly(track)) track else null
+        return if (isTrackPlayableDirectly(track) && !isRemoteUrlExpiredOrFailed(vid, track.uri)) track else null
     }
 
     fun isTrackPrewarmed(track: Track): Boolean {
-        if (isTrackPlayableDirectly(track)) return true
+        if (isTrackPlayableDirectly(track) && !isRemoteUrlExpiredOrFailed(extractVideoId(track), track.uri)) {
+            return true
+        }
         val vid = extractVideoId(track) ?: return false
         val cached = streamCache[vid] ?: return false
         if (System.currentTimeMillis() >= cached.expiresAtMs - 60_000L) return false
+        if (isRemoteUrlExpiredOrFailed(vid, cached.url)) return false
         val providerBuffered = streamCacheProvider?.isOpeningBuffered(vid, cached.url) ?: true
         return providerBuffered ||
             (InnerTubeClient.isHlsStreamUrl(cached.url) && openingBufferedAtMs.containsKey(vid))
@@ -848,13 +868,16 @@ class YouTubeMusicRepository(
     ): Result<ResolvedAudioStream> {
         if (!forceRefresh) {
             val cached = streamCache[videoId]
-            if (cached != null && System.currentTimeMillis() < cached.expiresAtMs - 60_000L) {
+            if (cached != null &&
+                System.currentTimeMillis() < cached.expiresAtMs - 60_000L &&
+                !isRemoteUrlExpiredOrFailed(videoId, cached.url)
+            ) {
                 markVideoReady(videoId)
                 return Result.success(cached)
             }
         }
         val excludedClients = if (forceRefresh) failedClientsByVideoId[videoId]?.activeKeys().orEmpty() else emptySet()
-        val excludedUrls = if (forceRefresh) failedUrlsByVideoId[videoId]?.activeKeys().orEmpty() else emptySet()
+        val excludedUrls = failedUrlsByVideoId[videoId]?.activeKeys().orEmpty()
         return innerTubeClient.resolveAudioStream(
             videoId = videoId,
             trackTitle = trackTitle,
@@ -884,7 +907,8 @@ class YouTubeMusicRepository(
         }
         val needsResolution = forceRefresh ||
             track.uri.startsWith("ytm://") ||
-            track.uri.contains("/streams/")
+            track.uri.contains("/streams/") ||
+            isRemoteUrlExpiredOrFailed(videoId, track.uri)
         if (!needsResolution) return Result.success(track)
 
         if (videoId.isNullOrBlank()) return Result.success(track)

@@ -24,7 +24,23 @@ data class ClientStreamHeaders(
  */
 object StreamRequestHeadersRegistry {
     private const val MAX_ENTRIES = 600
-    private val byUrl = ConcurrentHashMap<String, ClientStreamHeaders>()
+    private val VOLATILE_QUERY_PARAMS = setOf("range", "rn", "rbuf", "alr")
+    private val byCanonicalUrl = ConcurrentHashMap<String, ClientStreamHeaders>()
+
+    internal fun canonicalizeStreamUrl(url: String): String {
+        val withoutFragment = url.substringBefore('#')
+        val qIdx = withoutFragment.indexOf('?')
+        if (qIdx < 0) return withoutFragment
+        val base = withoutFragment.substring(0, qIdx)
+        val query = withoutFragment.substring(qIdx + 1)
+        if (query.isEmpty()) return base
+        val filtered = query.split('&').filter { part ->
+            if (part.isEmpty()) return@filter false
+            val key = part.substringBefore('=').lowercase(Locale.US)
+            key !in VOLATILE_QUERY_PARAMS
+        }
+        return if (filtered.isEmpty()) base else "$base?${filtered.joinToString("&")}"
+    }
 
     fun register(
         url: String?,
@@ -33,8 +49,8 @@ object StreamRequestHeadersRegistry {
         preferQueryRange: Boolean = false
     ) {
         if (url.isNullOrBlank() || !url.startsWith("http")) return
-        if (byUrl.size > MAX_ENTRIES) {
-            val iter = byUrl.keys.iterator()
+        if (byCanonicalUrl.size > MAX_ENTRIES) {
+            val iter = byCanonicalUrl.keys.iterator()
             var removed = 0
             while (iter.hasNext() && removed < MAX_ENTRIES / 3) {
                 iter.next()
@@ -42,7 +58,7 @@ object StreamRequestHeadersRegistry {
                 removed++
             }
         }
-        byUrl[url] = ClientStreamHeaders(
+        byCanonicalUrl[canonicalizeStreamUrl(url)] = ClientStreamHeaders(
             userAgent = userAgent,
             originUrl = originUrl?.takeIf { it.isNotBlank() },
             preferQueryRange = preferQueryRange
@@ -51,11 +67,11 @@ object StreamRequestHeadersRegistry {
 
     fun lookup(url: String?): ClientStreamHeaders? {
         if (url.isNullOrBlank()) return null
-        return byUrl[url]
+        return byCanonicalUrl[canonicalizeStreamUrl(url)]
     }
 
     fun clear() {
-        byUrl.clear()
+        byCanonicalUrl.clear()
     }
 }
 
