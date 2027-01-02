@@ -2,7 +2,6 @@ package com.example.playback
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,22 +19,6 @@ class DiagnosticLogger(private val context: Context) {
     fun log(tag: String, message: String) {
         val entry = "[${formatter.format(Date())}] [$tag] $message"
         _logs.value = (_logs.value + entry).takeLast(300)
-        val logTag = "artSie/$tag"
-        val isErrorLike = message.contains("error", ignoreCase = true) ||
-            message.contains("fail", ignoreCase = true) ||
-            message.contains("stall", ignoreCase = true) ||
-            message.contains("premature", ignoreCase = true) ||
-            message.contains("pause", ignoreCase = true) ||
-            message.contains("cooldown", ignoreCase = true) ||
-            message.contains("audio_focus", ignoreCase = true) ||
-            message.contains("truncated", ignoreCase = true)
-        runCatching {
-            if (isErrorLike) {
-                Log.e(logTag, message)
-            } else {
-                Log.d(logTag, message)
-            }
-        }
     }
 
     fun exportToLocalFile(): File {

@@ -75,7 +75,6 @@ data class PlaybackUiState(
     val isCurrentTrackArtTrackOnly: Boolean = false,
     val canUndoQueueChange: Boolean = false,
     val playbackError: String? = null,
-    val lastPlaybackError: String? = null,
     val requiresGoogleSignIn: Boolean = false
 ) {
     val activeVideoShortLabel: String?
@@ -335,39 +334,6 @@ class PlaybackManager(
         }
     }
 
-    private fun reportPlaybackError(message: String, requiresSignIn: Boolean = false) {
-        logger.log("PlaybackError", message)
-        _uiState.value = _uiState.value.copy(
-            playbackError = message,
-            lastPlaybackError = message,
-            requiresGoogleSignIn = requiresSignIn
-        )
-    }
-
-    private fun playbackStateLabel(state: Int): String = when (state) {
-        Player.STATE_IDLE -> "IDLE"
-        Player.STATE_BUFFERING -> "BUFFERING"
-        Player.STATE_READY -> "READY"
-        Player.STATE_ENDED -> "ENDED"
-        else -> "UNKNOWN($state)"
-    }
-
-    private fun playWhenReadyReasonLabel(reason: Int): String = when (reason) {
-        Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "USER_REQUEST"
-        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "AUDIO_FOCUS_LOSS"
-        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "AUDIO_BECOMING_NOISY"
-        Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "REMOTE"
-        Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "END_OF_MEDIA_ITEM"
-        else -> "OTHER($reason)"
-    }
-
-    private fun suppressionReasonLabel(reason: Int): String = when (reason) {
-        Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "NONE"
-        Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS -> "TRANSIENT_AUDIO_FOCUS_LOSS"
-        Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT -> "UNSUITABLE_AUDIO_OUTPUT"
-        else -> "OTHER($reason)"
-    }
-
     init {
         scope.launch {
             prefsRepo.preferencesFlow.collect { latest ->
@@ -470,14 +436,6 @@ class PlaybackManager(
                         recordPlayedTrackAsync(active)
                     }
                 } else {
-                    val activeTitle = _uiState.value.currentTrack?.title ?: "none"
-                    logger.log(
-                        "Playback",
-                        "Paused/stopped '$activeTitle' state=${playbackStateLabel(player.playbackState)} " +
-                            "playWhenReady=${player.playWhenReady} " +
-                            "suppression=${suppressionReasonLabel(player.playbackSuppressionReason)} " +
-                            "pos=${player.currentPosition}ms/${player.duration}ms buf=${player.bufferedPosition}ms"
-                    )
                     updateBufferingStateAndWatchdog(player)
                 }
                 _uiState.value = _uiState.value.copy(isPlaying = isPlaying)
@@ -648,12 +606,6 @@ class PlaybackManager(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                val active = _uiState.value.currentTrack
-                logger.log(
-                    "Playback",
-                    "state=${playbackStateLabel(playbackState)} track='${active?.title ?: "none"}' " +
-                        "pos=${player.currentPosition}ms/${player.duration}ms buf=${player.bufferedPosition}ms"
-                )
                 if (playbackState == Player.STATE_READY) {
                     consecutiveFailureCount = 0
                     stallRecoveryCount = 0
@@ -668,50 +620,15 @@ class PlaybackManager(
                     _uiState.value = _uiState.value.copy(isPlaying = actuallyPlaying)
                     if (actuallyPlaying) startPositionTicker() else positionTickerJob?.cancel()
                 }
-                if (playbackState == Player.STATE_ENDED) {
-                    val expectedDurMs = active?.durationMs ?: 0L
-                    val stoppedAtMs = player.currentPosition.coerceAtLeast(0L)
-                    if (expectedDurMs > 45_000L && stoppedAtMs in 1_000L until (expectedDurMs - 15_000L)) {
-                        reportPlaybackError(
-                            "Stream ended early at ${stoppedAtMs / 1000}s of ${expectedDurMs / 1000}s for '${active?.title ?: "track"}'."
-                        )
-                    }
-                    if (prefs.autoplayMode != AutoplayMode.OFF || prefs.continueToNextAlbum) {
-                        triggerAutoplay()
-                    }
+                if (playbackState == Player.STATE_ENDED &&
+                    (prefs.autoplayMode != AutoplayMode.OFF || prefs.continueToNextAlbum)
+                ) {
+                    triggerAutoplay()
                 }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                val reasonName = playWhenReadyReasonLabel(reason)
-                logger.log(
-                    "Playback",
-                    "playWhenReady=$playWhenReady reason=$reasonName pos=${player.currentPosition}ms/${player.duration}ms"
-                )
-                if (!playWhenReady && (
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
-                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
-                        )
-                ) {
-                    reportPlaybackError(
-                        if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
-                            "Playback paused: audio focus lost to another app or system sound."
-                        } else {
-                            "Playback paused: audio output disconnected."
-                        }
-                    )
-                }
                 updateBufferingStateAndWatchdog(player)
-            }
-
-            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
-                if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
-                    logger.log(
-                        "Playback",
-                        "Playback suppressed: ${suppressionReasonLabel(playbackSuppressionReason)} " +
-                            "pos=${player.currentPosition}ms"
-                    )
-                }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -768,12 +685,10 @@ class PlaybackManager(
                 val errorGen = trackTransitionGeneration
                 val classification = PlaybackErrorClassifier.classifyThrowable(error)
                 val remainingBufferMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
-                val causeDetail = error.cause?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "none"
                 logger.log(
                     "Playback",
                     "Player error: ${error.errorCodeName} bucket=${classification.bucket} " +
-                        "http=${classification.httpStatus ?: -1} pos=${player.currentPosition}ms/${player.duration}ms " +
-                        "bufferMs=$remainingBufferMs cause=$causeDetail - ${error.message}"
+                        "http=${classification.httpStatus ?: -1} bufferMs=$remainingBufferMs - ${error.message}"
                 )
                 bufferingWatchdogJob?.cancel()
                 activeRetryJob?.cancel(CancellationException("superseded_by_new_error"))
@@ -1214,20 +1129,8 @@ class PlaybackManager(
                         remainingBufferMs = remainingBufferMs,
                         eventLogger = eventLogger
                     )
-                    if (decision is RecoveryDecision.ContinueFromBuffer && progressExtensions < 6) {
-                        progressExtensions++
-                        logger.log(
-                            "Playback",
-                            "Watchdog waiting on buffer (${remainingBufferMs}ms) for '${latest.title}' at ${curPos}ms"
-                        )
-                        continue
-                    }
                     if (decision is RecoveryDecision.RetrySameUrl) {
                         stallRecoveryCount++
-                        logger.log(
-                            "Playback",
-                            "Watchdog retry #${decision.attempt} for '${latest.title}' at ${curPos}ms (buf=${remainingBufferMs}ms, delay=${decision.delayMs}ms)"
-                        )
                         delay(decision.delayMs)
                         ensureActive()
                         if (watchdogGen != trackTransitionGeneration ||
@@ -1236,10 +1139,8 @@ class PlaybackManager(
                         ) {
                             return@launch
                         }
-                        if (remainingBufferMs <= 500L) {
-                            player.seekTo(idx, curPos)
-                            player.prepare()
-                        }
+                        player.seekTo(idx, curPos)
+                        player.prepare()
                         player.play()
                         return@launch
                     }
@@ -1286,15 +1187,14 @@ class PlaybackManager(
                     )
                     isResolvingActiveTrack = true
                     refreshPlaybackBusyState()
-                    val refreshResult = try {
-                        resolveTrackResult(latest, true)
+                    val refreshed = try {
+                        resolveTrackResult(latest, true).getOrNull()
                     } finally {
                         isResolvingActiveTrack = false
                         refreshPlaybackBusyState()
                     }
                     ensureActive()
                     if (watchdogGen != trackTransitionGeneration) return@launch
-                    val refreshed = refreshResult.getOrNull()
                     if (refreshed != null &&
                         !refreshed.isUnresolvedRemoteUri &&
                         player.currentMediaItemIndex == idx &&
@@ -1311,16 +1211,7 @@ class PlaybackManager(
                             player.prepare()
                             player.play()
                         }
-                    } else if (refreshed == null || refreshed.isUnresolvedRemoteUri) {
-                        val reason = refreshResult.exceptionOrNull()?.message ?: "buffering stall recovery failed"
-                        reportPlaybackError(
-                            "Playback stalled at ${curPos / 1000}s for '${latest.title}': $reason"
-                        )
                     }
-                } else {
-                    reportPlaybackError(
-                        "Playback stalled at ${curPos / 1000}s for '${latest.title}' (buffer=${remainingBufferMs}ms)."
-                    )
                 }
                 return@launch
             }
@@ -1334,10 +1225,8 @@ class PlaybackManager(
         autoAdvance: Boolean = true
     ) {
         consecutiveFailureCount++
-        logger.log("PlaybackError", reason)
         _uiState.value = _uiState.value.copy(
             playbackError = reason,
-            lastPlaybackError = reason,
             requiresGoogleSignIn = requiresSignIn
         )
         if (_partyState.value.isActive) {
