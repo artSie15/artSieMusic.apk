@@ -252,6 +252,7 @@ class AppContainer(application: Application) {
             }
         }
     }.also { pm ->
+        streamCacheProvider.activePlaybackVideoIdProvider = { pm.currentPlayingVideoId() }
         youTubeMusicRepository.activePlayingVideoIdProvider = { pm.currentPlayingVideoId() }
         youTubeMusicRepository.onStreamResolved = { videoId, stream ->
             pm.onExternalStreamResolved(videoId, stream.url, stream.codec, stream.bitrateKbps)

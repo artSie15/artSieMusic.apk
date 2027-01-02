@@ -76,6 +76,19 @@ class StreamCacheProvider(
     private val prewarmedStreamKeys = ConcurrentHashMap.newKeySet<String>()
     private val prewarmedHlsKeys = ConcurrentHashMap.newKeySet<String>()
     private val activePrewarmWriters = ConcurrentHashMap<String, CacheWriter>()
+    private val activeFullCacheWriters = ConcurrentHashMap<String, CacheWriter>()
+    @Volatile
+    var activePlaybackVideoIdProvider: (() -> String?)? = null
+    private data class DeferredFullCacheRequest(
+        val videoId: String,
+        val streamUrl: String,
+        val codecName: String,
+        val bitrateKbps: Int,
+        val sampleRateHz: Int,
+        val isPinnedLiked: Boolean
+    )
+    @Volatile
+    private var pendingFullCacheRequest: DeferredFullCacheRequest? = null
     private val offlineIndexScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val offlineIndexFile = File(context.filesDir, OFFLINE_INDEX_FILE_NAME)
     private val offlineIndexJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -273,18 +286,25 @@ class StreamCacheProvider(
         playbackBusy = busy
         if (busy) {
             cancelAllPrewarms()
+        } else {
+            flushPendingFullCacheIfIdle()
         }
     }
 
     fun cancelPrewarm(videoId: String?) {
         val clean = videoId?.trim()?.takeIf { it.isNotBlank() } ?: return
         activePrewarmWriters.remove(clean)?.cancel()
+        activeFullCacheWriters.remove(clean)?.cancel()
     }
 
     fun cancelAllPrewarms() {
         val keys = activePrewarmWriters.keys.toList()
         for (key in keys) {
             activePrewarmWriters.remove(key)?.cancel()
+        }
+        val fullKeys = activeFullCacheWriters.keys.toList()
+        for (key in fullKeys) {
+            activeFullCacheWriters.remove(key)?.cancel()
         }
         runCatching { prewarmHttpClient.dispatcher.cancelAll() }
     }
@@ -329,6 +349,27 @@ class StreamCacheProvider(
 
     private fun buildPrewarmCacheDataSourceFactory(): CacheDataSource.Factory =
         buildCacheFactoryForClient(prewarmCallFactory)
+
+    private fun buildFullCacheDataSourceFactory(): CacheDataSource.Factory {
+        val cache = getOrCreateCache()
+        val guardedUpstream = NonHtmlGuardDataSource.Factory(OkHttpDataSource.Factory(prewarmCallFactory))
+        val chunkedUpstream = RangeChunkingDataSource.Factory(
+            upstreamFactory = guardedUpstream,
+            initialChunkBytes = 512L * 1024L,
+            chunkBytes = 1024L * 1024L,
+            maxChunkRetries = 2
+        )
+        val upstream = DefaultDataSource.Factory(context, chunkedUpstream)
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setCacheWriteDataSinkFactory(
+                CacheDataSink.Factory()
+                    .setCache(cache)
+                    .setFragmentSize(CACHE_FRAGMENT_BYTES)
+            )
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
 
     private fun hasCachedAtLeast(cache: SimpleCache, key: String, requiredBytes: Long): Boolean {
         val cached = cache.getCachedBytes(key, 0L, requiredBytes)
@@ -858,9 +899,78 @@ class StreamCacheProvider(
         return refreshed
     }
 
+    private fun flushPendingFullCacheIfIdle() {
+        val pending = pendingFullCacheRequest ?: return
+        val activeId = activePlaybackVideoIdProvider?.invoke()
+        if (shouldDeferFullOfflineCache(playbackBusy, activeId, pending.videoId)) return
+        pendingFullCacheRequest = null
+        launchFullOfflineCacheWorker(pending)
+    }
+
+    private fun launchFullOfflineCacheWorker(req: DeferredFullCacheRequest) {
+        val cleanId = req.videoId
+        val key = computeCacheKey(cleanId, req.streamUrl) ?: return
+        if (!activeFullCacheIds.add(cleanId)) return
+        offlineIndexScope.launch {
+            var writer: CacheWriter? = null
+            try {
+                if (shouldDeferFullOfflineCache(playbackBusy, activePlaybackVideoIdProvider?.invoke(), cleanId)) {
+                    pendingFullCacheRequest = req
+                    return@launch
+                }
+                val cache = runCatching { getOrCreateCache() }.getOrNull() ?: return@launch
+                val existingLen = runCatching {
+                    ContentMetadata.getContentLength(cache.getContentMetadata(key))
+                }.getOrDefault(C.LENGTH_UNSET.toLong())
+                if (existingLen > 0L && runCatching { cache.getCachedBytes(key, 0L, existingLen) >= existingLen }.getOrDefault(false)) {
+                    recordPlayedStreamMeta(
+                        cleanId, req.streamUrl, req.codecName, req.bitrateKbps, req.sampleRateHz,
+                        isPinnedLiked = if (req.isPinnedLiked) true else null
+                    )
+                    return@launch
+                }
+                if (isDeviceOffline()) return@launch
+                if (shouldDeferFullOfflineCache(playbackBusy, activePlaybackVideoIdProvider?.invoke(), cleanId)) {
+                    pendingFullCacheRequest = req
+                    return@launch
+                }
+
+                val factory = buildFullCacheDataSourceFactory()
+                val ds = factory.createDataSourceForDownloading()
+                val spec = DataSpec.Builder()
+                    .setUri(Uri.parse(req.streamUrl))
+                    .setPosition(0L)
+                    .setLength(MAX_FULL_OFFLINE_CACHE_BYTES)
+                    .setKey(key)
+                    .build()
+                val activeWriter = CacheWriter(ds, spec, ByteArray(32 * 1024), null)
+                writer = activeWriter
+                activeFullCacheWriters.put(cleanId, activeWriter)?.cancel()
+                if (shouldDeferFullOfflineCache(playbackBusy, activePlaybackVideoIdProvider?.invoke(), cleanId)) {
+                    activeFullCacheWriters.remove(cleanId, activeWriter)
+                    activeWriter.cancel()
+                    pendingFullCacheRequest = req
+                    return@launch
+                }
+                runCatching { activeWriter.cache() }
+                recordPlayedStreamMeta(
+                    videoId = cleanId,
+                    streamUrl = req.streamUrl,
+                    codecName = req.codecName,
+                    bitrateKbps = req.bitrateKbps,
+                    sampleRateHz = req.sampleRateHz,
+                    isPinnedLiked = if (req.isPinnedLiked) true else null
+                )
+            } finally {
+                writer?.let { activeFullCacheWriters.remove(cleanId, it) }
+                activeFullCacheIds.remove(cleanId)
+            }
+        }
+    }
+
     /**
-     * Downloads the full audio stream into SimpleCache in the background so played and liked
-     * online tracks stay playable offline even without an explicit download.
+     * Records played/liked stream metadata immediately and tops up missing bytes in SimpleCache
+     * only when doing so will not contend with the actively playing online track.
      */
     fun cacheFullTrackForOffline(
         videoId: String?,
@@ -873,7 +983,7 @@ class StreamCacheProvider(
         val cleanId = videoId?.trim()?.takeIf { it.isNotBlank() } ?: return
         if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) return
         if (InnerTubeClient.isHlsStreamUrl(streamUrl)) return
-        val key = computeCacheKey(cleanId, streamUrl) ?: return
+        computeCacheKey(cleanId, streamUrl) ?: return
 
         recordPlayedStreamMeta(
             videoId = cleanId,
@@ -884,41 +994,29 @@ class StreamCacheProvider(
             isPinnedLiked = if (isPinnedLiked) true else null
         )
 
-        if (!activeFullCacheIds.add(cleanId)) return
-        offlineIndexScope.launch {
-            try {
-                val cache = runCatching { getOrCreateCache() }.getOrNull() ?: return@launch
-                val existingLen = runCatching {
-                    ContentMetadata.getContentLength(cache.getContentMetadata(key))
-                }.getOrDefault(C.LENGTH_UNSET.toLong())
-                if (existingLen > 0L && runCatching { cache.getCachedBytes(key, 0L, existingLen) >= existingLen }.getOrDefault(false)) {
-                    recordPlayedStreamMeta(cleanId, streamUrl, codecName, bitrateKbps, sampleRateHz, isPinnedLiked = if (isPinnedLiked) true else null)
-                    return@launch
-                }
-                if (isDeviceOffline()) return@launch
-
-                val factory = buildCacheFactoryForClient(prewarmHttpClient)
-                val ds = factory.createDataSourceForDownloading()
-                val spec = DataSpec.Builder()
-                    .setUri(Uri.parse(streamUrl))
-                    .setPosition(0L)
-                    .setLength(MAX_FULL_OFFLINE_CACHE_BYTES)
-                    .setKey(key)
-                    .build()
-                val writer = CacheWriter(ds, spec, ByteArray(32 * 1024), null)
-                runCatching { writer.cache() }
-                recordPlayedStreamMeta(
-                    videoId = cleanId,
-                    streamUrl = streamUrl,
-                    codecName = codecName,
-                    bitrateKbps = bitrateKbps,
-                    sampleRateHz = sampleRateHz,
-                    isPinnedLiked = if (isPinnedLiked) true else null
-                )
-            } finally {
-                activeFullCacheIds.remove(cleanId)
+        val request = DeferredFullCacheRequest(
+            videoId = cleanId,
+            streamUrl = streamUrl,
+            codecName = codecName,
+            bitrateKbps = bitrateKbps,
+            sampleRateHz = sampleRateHz,
+            isPinnedLiked = isPinnedLiked
+        )
+        // ExoPlayer's CacheDataSource already persists bytes as the active track plays.
+        // Never race it with a second download from byte 0 on the same key and connection.
+        val activeId = activePlaybackVideoIdProvider?.invoke()
+        if (shouldDeferFullOfflineCache(playbackBusy, activeId, cleanId)) {
+            val previous = pendingFullCacheRequest
+            pendingFullCacheRequest = request
+            if (previous != null &&
+                previous.videoId != cleanId &&
+                !shouldDeferFullOfflineCache(playbackBusy, activeId, previous.videoId)
+            ) {
+                launchFullOfflineCacheWorker(previous)
             }
+            return
         }
+        launchFullOfflineCacheWorker(request)
     }
 
     fun release() {
@@ -946,6 +1044,12 @@ class StreamCacheProvider(
         const val LOSSLESS_PREFETCH_BYTES = 384L * 1024L // ~2-4s of lossless FLAC audio + header
         const val LOSSLESS_NEXT_TRACK_PREFETCH_BYTES = 768L * 1024L // ~5-7s for next-in-queue lossless transitions
         private const val MIN_CONSIDERED_BUFFERED_BYTES = 48L * 1024L
+
+        internal fun shouldDeferFullOfflineCache(
+            playbackBusy: Boolean,
+            activePlayingVideoId: String?,
+            targetVideoId: String
+        ): Boolean = playbackBusy || (!activePlayingVideoId.isNullOrBlank() && activePlayingVideoId == targetVideoId)
 
         fun calculateDirectorySizeBytes(dir: File): Long {
             if (!dir.exists()) return 0L

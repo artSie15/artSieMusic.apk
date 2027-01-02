@@ -300,7 +300,7 @@ class RangeChunkingDataSource(
 
     companion object {
         const val DEFAULT_INITIAL_CHUNK_BYTES = 512L * 1024L
-        const val DEFAULT_CHUNK_BYTES = 1024L * 1024L
+        const val DEFAULT_CHUNK_BYTES = 2L * 1024L * 1024L
         const val DEFAULT_MAX_CHUNK_RETRIES = 6
 
         internal fun shouldTreat416AsEof(

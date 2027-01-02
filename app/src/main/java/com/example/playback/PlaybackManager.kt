@@ -30,6 +30,7 @@ import com.example.data.model.Track
 import com.example.data.model.UserPreferences
 import com.example.data.model.VideoQualityOption
 import com.example.data.remote.InnerTubeClient
+import com.example.data.remote.StreamRequestHeadersRegistry
 import com.example.data.remote.YouTubeVideoSearchHelper
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
@@ -56,6 +57,7 @@ data class PlaybackUiState(
     val queue: List<Track> = emptyList(),
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
@@ -192,6 +194,34 @@ class PlaybackManager(
     private fun isRemoteTrack(track: Track?): Boolean {
         val t = track ?: return false
         return t.isUnresolvedRemoteUri || t.uri.startsWith("http://") || t.uri.startsWith("https://")
+    }
+
+    private fun syncPlaybackUiState(player: Player) {
+        val activeTrack = _uiState.value.queue.getOrNull(player.currentMediaItemIndex) ?: _uiState.value.currentTrack
+        val remote = isRemoteTrack(activeTrack)
+        val isBuffering = player.playbackState == Player.STATE_BUFFERING &&
+            player.playWhenReady &&
+            !userExplicitlyPaused
+        val displayIsPlaying = resolveDisplayIsPlaying(
+            playerIsPlaying = player.isPlaying,
+            playWhenReady = player.playWhenReady,
+            playbackState = player.playbackState,
+            userExplicitlyPaused = userExplicitlyPaused,
+            isResolving = isResolvingActiveTrack,
+            isRemoteTrack = remote
+        )
+        val currentState = _uiState.value
+        if (currentState.isPlaying != displayIsPlaying || currentState.isBuffering != isBuffering) {
+            _uiState.value = currentState.copy(
+                isPlaying = displayIsPlaying,
+                isBuffering = isBuffering
+            )
+        }
+        if (displayIsPlaying) {
+            if (positionTickerJob?.isActive != true) startPositionTicker()
+        } else {
+            positionTickerJob?.cancel()
+        }
     }
 
     fun currentPlayingVideoId(): String? = _uiState.value.currentTrack?.let { extractVideoId(it) }
@@ -448,8 +478,7 @@ class PlaybackManager(
                 } else {
                     updateBufferingStateAndWatchdog(player)
                 }
-                _uiState.value = _uiState.value.copy(isPlaying = isPlaying)
-                if (isPlaying) startPositionTicker() else positionTickerJob?.cancel()
+                syncPlaybackUiState(player)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -657,11 +686,7 @@ class PlaybackManager(
                     }
                 }
                 updateBufferingStateAndWatchdog(player)
-                val actuallyPlaying = player.isPlaying
-                if (actuallyPlaying != _uiState.value.isPlaying) {
-                    _uiState.value = _uiState.value.copy(isPlaying = actuallyPlaying)
-                    if (actuallyPlaying) startPositionTicker() else positionTickerJob?.cancel()
-                }
+                syncPlaybackUiState(player)
                 if (playbackState == Player.STATE_ENDED) {
                     val idx = player.currentMediaItemIndex
                     val activeTrack = _uiState.value.queue.getOrNull(idx) ?: _uiState.value.currentTrack
@@ -1276,12 +1301,13 @@ class PlaybackManager(
                 }
                 val curBuffered = player.bufferedPosition.coerceAtLeast(0L)
                 val remainingBufferMs = (curBuffered - curPos).coerceAtLeast(0L)
-                // Keep playing from existing buffer during brief stalls; only escalate once buffer drains.
-                if (remainingBufferMs > 1_500L && progressExtensions < 6) {
+                // Keep playing from existing buffer during brief stalls; do not wipe buffered bytes
+                // with seekTo/prepare while data is still arriving from the CDN.
+                if (remainingBufferMs > 800L && progressExtensions < 10) {
                     progressExtensions++
                     continue
                 }
-                if (curBuffered > lastBuffered + 600L && progressExtensions < 6) {
+                if (curBuffered > lastBuffered + 128L && progressExtensions < 10) {
                     lastBuffered = curBuffered
                     progressExtensions++
                     continue
@@ -1375,14 +1401,20 @@ class PlaybackManager(
                             isPlaying = player.isPlaying
                         )
                     ) {
-                        updateQueueTrackAt(idx, refreshed)
-                        if (idx in 0 until player.mediaItemCount) {
-                            player.replaceMediaItem(idx, toMediaItem(refreshed))
-                            if (curPos > 1_500L) {
-                                player.seekTo(idx, curPos)
+                        val shouldSwap = shouldReplaceWithRefreshedUrl(
+                            currentUrl = latest.uri,
+                            refreshedUrl = refreshed.uri
+                        ) || remainingBufferMs <= 0L
+                        if (shouldSwap) {
+                            updateQueueTrackAt(idx, refreshed)
+                            if (idx in 0 until player.mediaItemCount) {
+                                player.replaceMediaItem(idx, toMediaItem(refreshed))
+                                if (curPos > 1_500L) {
+                                    player.seekTo(idx, curPos)
+                                }
+                                player.prepare()
+                                player.play()
                             }
-                            player.prepare()
-                            player.play()
                         }
                         // Keep watching in case the refreshed URL also stalls.
                         continue
@@ -1517,6 +1549,7 @@ class PlaybackManager(
                 }
                 if (refreshed != null &&
                     !refreshed.isUnresolvedRemoteUri &&
+                    shouldReplaceWithRefreshedUrl(currentUrl = track.uri, refreshedUrl = refreshed.uri) &&
                     index in 0 until ctrl.mediaItemCount &&
                     ctrl.currentMediaItemIndex == index
                 ) {
@@ -2073,9 +2106,17 @@ class PlaybackManager(
     fun togglePlayPause() {
         val ctrl = controller ?: return
         val fadeMs = prefs.fadeOnPlayPauseSkipMs.coerceIn(0, 1000).toLong()
-        if (ctrl.isPlaying) {
+        if (shouldPauseOnToggle(
+                playerIsPlaying = ctrl.isPlaying,
+                playWhenReady = ctrl.playWhenReady,
+                playbackState = ctrl.playbackState,
+                userExplicitlyPaused = userExplicitlyPaused,
+                isResolving = isResolvingActiveTrack
+            )
+        ) {
             userExplicitlyPaused = true
-            if (fadeMs > 0L) {
+            _uiState.value = _uiState.value.copy(isPlaying = false, isBuffering = false)
+            if (fadeMs > 0L && ctrl.isPlaying) {
                 animateControllerVolume(from = ctrl.volume, to = 0f, durationMs = fadeMs) {
                     ctrl.pause()
                     ctrl.volume = targetEffectiveVolume()
@@ -3010,18 +3051,29 @@ class PlaybackManager(
             while (true) {
                 val ctrl = controller
                 if (ctrl != null) {
+                    val activeTrack = _uiState.value.currentTrack
                     val isCurrentlyPlaying = ctrl.isPlaying
-                    if (!isCurrentlyPlaying) {
-                        if (_uiState.value.isPlaying) {
-                            _uiState.value = _uiState.value.copy(isPlaying = false)
+                    val displayIsPlaying = resolveDisplayIsPlaying(
+                        playerIsPlaying = isCurrentlyPlaying,
+                        playWhenReady = ctrl.playWhenReady,
+                        playbackState = ctrl.playbackState,
+                        userExplicitlyPaused = userExplicitlyPaused,
+                        isResolving = isResolvingActiveTrack,
+                        isRemoteTrack = isRemoteTrack(activeTrack)
+                    )
+                    if (!displayIsPlaying) {
+                        if (_uiState.value.isPlaying || _uiState.value.isBuffering) {
+                            _uiState.value = _uiState.value.copy(isPlaying = false, isBuffering = false)
                         }
                         break
                     }
-                    val pos = ctrl.currentPosition.coerceAtLeast(0L)
-                    if (pos != _positionMs.value) {
-                        _positionMs.value = pos
+                    val pos = if (isCurrentlyPlaying) {
+                        ctrl.currentPosition.coerceAtLeast(0L).also {
+                            if (it != _positionMs.value) _positionMs.value = it
+                        }
+                    } else {
+                        _positionMs.value.coerceAtLeast(0L)
                     }
-                    val activeTrack = _uiState.value.currentTrack
                     if (activeTrack != null && !healthyProgressResetDoneForActive) {
                         val activeUrl = if (_uiState.value.isVideoModeActive && !_uiState.value.activeVideoUri.isNullOrBlank()) {
                             _uiState.value.activeVideoUri!!
@@ -3055,6 +3107,7 @@ class PlaybackManager(
                         _uiState.value = _uiState.value.copy(durationMs = dur)
                     }
                     // Proactively refresh expiring signed audio URLs before the CDN returns 403 mid-song.
+                    val remainingTrackMs = if (dur > 0L) (dur - pos).coerceAtLeast(0L) else Long.MAX_VALUE
                     if (activeTrack != null &&
                         !_uiState.value.isVideoModeActive &&
                         !activeTrack.isUnresolvedRemoteUri &&
@@ -3067,7 +3120,8 @@ class PlaybackManager(
                             trackId = activeTrack.id,
                             streamUrl = activeTrack.uri,
                             lastRefreshTrackId = lastProactiveRefreshTrackId,
-                            lastRefreshAtMs = lastProactiveRefreshAtMs
+                            lastRefreshAtMs = lastProactiveRefreshAtMs,
+                            remainingTrackMs = remainingTrackMs
                         )
                     ) {
                         refreshActiveTrackPreservingPosition(
@@ -3136,7 +3190,8 @@ class PlaybackManager(
         internal const val MAX_WATCHDOG_REFRESH_ATTEMPTS = 4
         internal const val MAX_PREMATURE_END_RECOVERIES = 2
         internal const val PROACTIVE_REFRESH_COOLDOWN_MS = 30_000L
-        internal const val PROACTIVE_REFRESH_MARGIN_MS = 120_000L
+        internal const val PROACTIVE_REFRESH_MARGIN_MS = 60_000L
+        internal const val PROACTIVE_REFRESH_END_SAFETY_MS = 15_000L
 
         internal fun shouldAutoAdvanceOnPlaybackError(isRemoteTrack: Boolean): Boolean = !isRemoteTrack
 
@@ -3145,6 +3200,41 @@ class PlaybackManager(
             sameTrack: Boolean,
             isPlaying: Boolean
         ): Boolean = !userExplicitlyPaused && sameTrack && !isPlaying
+
+        internal fun resolveDisplayIsPlaying(
+            playerIsPlaying: Boolean,
+            playWhenReady: Boolean,
+            playbackState: Int,
+            userExplicitlyPaused: Boolean,
+            isResolving: Boolean,
+            isRemoteTrack: Boolean
+        ): Boolean {
+            if (playerIsPlaying) return true
+            if (userExplicitlyPaused || !isRemoteTrack) return false
+            return isResolving || (playWhenReady && playbackState == Player.STATE_BUFFERING)
+        }
+
+        internal fun shouldPauseOnToggle(
+            playerIsPlaying: Boolean,
+            playWhenReady: Boolean,
+            playbackState: Int,
+            userExplicitlyPaused: Boolean,
+            isResolving: Boolean
+        ): Boolean = playerIsPlaying ||
+            (playWhenReady && !userExplicitlyPaused && (playbackState == Player.STATE_BUFFERING || isResolving))
+
+        internal fun shouldReplaceWithRefreshedUrl(
+            currentUrl: String,
+            refreshedUrl: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!refreshedUrl.startsWith("http://") && !refreshedUrl.startsWith("https://")) return false
+            val curCanonical = StreamRequestHeadersRegistry.canonicalizeStreamUrl(currentUrl)
+            val newCanonical = StreamRequestHeadersRegistry.canonicalizeStreamUrl(refreshedUrl)
+            if (curCanonical == newCanonical) return false
+            if (InnerTubeClient.isStreamUrlExpired(refreshedUrl, marginMs = 10_000L, nowMs = nowMs)) return false
+            return true
+        }
 
         internal fun isPrematureRemoteEnd(
             isRemote: Boolean,
@@ -3160,16 +3250,19 @@ class PlaybackManager(
             streamUrl: String,
             lastRefreshTrackId: String?,
             lastRefreshAtMs: Long,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            remainingTrackMs: Long = Long.MAX_VALUE
         ): Boolean {
             if (lastRefreshTrackId == trackId && (nowMs - lastRefreshAtMs) < PROACTIVE_REFRESH_COOLDOWN_MS) {
                 return false
             }
-            return InnerTubeClient.isStreamUrlExpired(
-                url = streamUrl,
-                marginMs = PROACTIVE_REFRESH_MARGIN_MS,
-                nowMs = nowMs
-            )
+            val expiryMs = InnerTubeClient.extractStreamExpiryMs(streamUrl) ?: return false
+            val msUntilExpiry = expiryMs - nowMs
+            // Never interrupt playback to refresh a signed URL that will outlive the rest of the track.
+            if (remainingTrackMs != Long.MAX_VALUE && msUntilExpiry > remainingTrackMs + PROACTIVE_REFRESH_END_SAFETY_MS) {
+                return false
+            }
+            return msUntilExpiry <= PROACTIVE_REFRESH_MARGIN_MS
         }
     }
 }

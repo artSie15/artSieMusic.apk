@@ -4212,15 +4212,20 @@ class InnerTubeClient(
 
         internal fun hasNParam(url: String): Boolean = N_PARAM_REGEX.containsMatchIn(url)
 
+        internal fun extractStreamExpiryMs(url: String): Long? {
+            if (!url.startsWith("http://") && !url.startsWith("https://")) return null
+            val expireSec = EXPIRE_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                ?: return null
+            return expireSec * 1000L
+        }
+
         internal fun isStreamUrlExpired(
             url: String,
             marginMs: Long = 60_000L,
             nowMs: Long = System.currentTimeMillis()
         ): Boolean {
-            if (!url.startsWith("http://") && !url.startsWith("https://")) return false
-            val expireSec = EXPIRE_PARAM_REGEX.find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                ?: return false
-            return (expireSec * 1000L) - marginMs <= nowMs
+            val expiryMs = extractStreamExpiryMs(url) ?: return false
+            return expiryMs - marginMs <= nowMs
         }
 
         internal fun computeStreamExpiresAtMs(
