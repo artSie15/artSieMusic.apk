@@ -397,6 +397,12 @@ class OpenMusicRepository(
         }
     }
 
+    fun peekStreamExpiryMs(track: Track): Long? {
+        val cacheId = track.openMusicCacheId ?: return null
+        val entry = streamCache[cacheId] ?: return null
+        return entry.cachedAtMs + STREAM_CACHE_TTL_MS
+    }
+
     fun peekCachedTrack(track: Track): Track? {
         val provider = track.openMusicProvider ?: return null
         val cacheId = track.openMusicCacheId ?: return null
@@ -407,7 +413,16 @@ class OpenMusicRepository(
         val now = System.currentTimeMillis()
         if (entry != null && now - entry.cachedAtMs < STREAM_CACHE_TTL_MS) {
             val pick = pickPlayableUrl(entry.resolved, failed)
-            if (pick != null) return applyResolved(normalized, entry.resolved, pick)
+            if (pick != null) {
+                if (streamCacheProvider.isOpeningBuffered(cacheId, pick)) {
+                    eventLogger.logPrefetchHit(
+                        trackId = cacheId,
+                        url = pick,
+                        reason = "open_music_buffered_hit"
+                    )
+                }
+                return applyResolved(normalized, entry.resolved, pick)
+            }
         }
 
         if (streamCacheProvider.isDeviceOffline()) {
@@ -529,6 +544,13 @@ class OpenMusicRepository(
         if (!forceRefresh && (streamCacheProvider.isOpeningBuffered(cacheId, primary) ||
                 provider == OpenMusicProvider.SUBSONIC || provider == OpenMusicProvider.JELLYFIN)
         ) {
+            if (streamCacheProvider.isOpeningBuffered(cacheId, primary)) {
+                eventLogger.logPrefetchHit(
+                    trackId = cacheId,
+                    url = primary,
+                    reason = "open_music_opening_buffered"
+                )
+            }
             val updated = applyResolved(normalized, resolved, primary)
             onStreamResolved?.invoke(cacheId, primary, updated.codec, updated.bitrateKbps)
             return@withContext Result.success(updated)
@@ -536,6 +558,7 @@ class OpenMusicRepository(
 
         // For Internet Archive & Jamendo, verify and seed opening 64 KB so ExoPlayer starts cleanly & fails over across mirrors.
         var lastCandidate = primary
+        var didRefreshForAuth = false
         for ((idx, candidate) in candidates.take(4).withIndex()) {
             currentCoroutineContext().ensureActive()
             lastCandidate = candidate
@@ -543,6 +566,7 @@ class OpenMusicRepository(
             var probeResult: Result<Unit> = Result.failure(IOException("Probe skipped"))
             while (attempt < 2) {
                 attempt++
+                currentCoroutineContext().ensureActive()
                 probeResult = streamCacheProvider.verifyAndSeedOpeningResult(cacheId, candidate)
                 if (probeResult.isSuccess) break
                 val classification = PlaybackErrorClassifier.classifyThrowable(probeResult.exceptionOrNull())
@@ -564,6 +588,27 @@ class OpenMusicRepository(
                     )
                     delay(delayMs)
                     continue
+                }
+                if (classification.bucket == PlaybackErrorBucket.STALE_AUTH && !didRefreshForAuth) {
+                    didRefreshForAuth = true
+                    eventLogger.logUrlRefresh(
+                        trackId = cacheId,
+                        url = candidate,
+                        httpStatus = classification.httpStatus,
+                        attempt = 1,
+                        remainingBufferMs = 0L,
+                        reason = classification.reason
+                    )
+                    val refreshed = resolveStreamDeduped(normalized, provider, cacheId, forceRefresh = true).getOrNull()
+                    if (refreshed != null && ServerUrlValidator.isSafeHttpUrl(refreshed.streamUrl)) {
+                        val refreshedProbe = streamCacheProvider.verifyAndSeedOpeningResult(cacheId, refreshed.streamUrl)
+                        if (refreshedProbe.isSuccess) {
+                            addReadyTrackId(cacheId)
+                            val updated = applyResolved(normalized, refreshed, refreshed.streamUrl)
+                            onStreamResolved?.invoke(cacheId, refreshed.streamUrl, updated.codec, updated.bitrateKbps)
+                            return@withContext Result.success(updated)
+                        }
+                    }
                 }
                 break
             }

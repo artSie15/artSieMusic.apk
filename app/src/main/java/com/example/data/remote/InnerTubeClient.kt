@@ -15,6 +15,9 @@ import com.example.playback.PlaybackEventLogger
 import com.example.playback.PlaybackTimeouts
 import com.example.playback.RetryPolicy
 import com.example.playback.StreamHttpException
+import com.example.playback.executeCancellable
+import com.example.playback.runCatchingCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -129,8 +132,16 @@ class InnerTubeClient(
     private val inFlightVideoResolutions = ConcurrentHashMap<String, Deferred<Result<ResolvedAudioStream>>>()
     private val clientCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val videoClientCooldownUntilMs = ConcurrentHashMap<String, Long>()
-    private val pipedHealthTracker = FallbackInstanceHealthTracker()
-    private val invidiousHealthTracker = FallbackInstanceHealthTracker()
+    private val trackClientCooldownUntilMs = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
+    private val trackVideoClientCooldownUntilMs = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
+    private val pipedHealthTracker = FallbackInstanceHealthTracker(
+        failureCooldownMs = 120_000L,
+        failuresBeforeCooldown = 2
+    )
+    private val invidiousHealthTracker = FallbackInstanceHealthTracker(
+        failureCooldownMs = 120_000L,
+        failuresBeforeCooldown = 2
+    )
 
     @Volatile
     private var lastCipherInvalidateAtMs: Long = 0L
@@ -1088,8 +1099,19 @@ class InnerTubeClient(
             else -> listOf("ANDROID_VR", "IOS", "ANDROID", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "TVHTML5", "MWEB", "WEB_REMIX", "WEB")
         }
 
-        val cooldownMap = if (preferVideo) videoClientCooldownUntilMs else clientCooldownUntilMs
+        val globalCooldownMap = if (preferVideo) videoClientCooldownUntilMs else clientCooldownUntilMs
+        val trackCooldownMap = (if (preferVideo) trackVideoClientCooldownUntilMs else trackClientCooldownUntilMs)
+            .computeIfAbsent(videoId) { ConcurrentHashMap() }
         val nowMs = System.currentTimeMillis()
+        val combinedCooldowns = HashMap<String, Long>(globalCooldownMap.size + trackCooldownMap.size)
+        for ((client, until) in globalCooldownMap) {
+            if (until > nowMs) combinedCooldowns[client] = until
+        }
+        for ((client, until) in trackCooldownMap) {
+            if (until > nowMs) {
+                combinedCooldowns[client] = maxOf(combinedCooldowns[client] ?: 0L, until)
+            }
+        }
         val orderedNames = reorderClientNames(
             baseOrder = baseOrder,
             preferredClient = when {
@@ -1098,7 +1120,7 @@ class InnerTubeClient(
                 isSignedIn -> preferredAuthClient
                 else -> preferredGuestClient
             },
-            cooldownUntilMs = cooldownMap,
+            cooldownUntilMs = combinedCooldowns,
             excludedClients = excludedClients,
             nowMs = nowMs
         )
@@ -1116,7 +1138,7 @@ class InnerTubeClient(
                 null
             }
             val vd = if (profile.sendVisitorData) ensureVisitorData(videoId) else cachedVisitorData
-            return runCatching {
+            return runCatchingCancellable {
                 requestPlayerStream(
                     videoId = videoId,
                     profile = profile,
@@ -1135,8 +1157,10 @@ class InnerTubeClient(
 
         fun onProfileSuccess(profile: PlayerClientProfile, resolved: ResolvedAudioStream) {
             val baseClient = resolved.clientUsed.substringBefore('-')
-            cooldownMap.remove(profile.clientName)
-            cooldownMap.remove(baseClient)
+            globalCooldownMap.remove(profile.clientName)
+            globalCooldownMap.remove(baseClient)
+            trackCooldownMap.remove(profile.clientName)
+            trackCooldownMap.remove(baseClient)
             if (baseClient in profilesByName) {
                 when {
                     preferVideo && isSignedIn -> preferredAuthVideoClient = baseClient
@@ -1149,23 +1173,27 @@ class InnerTubeClient(
         }
 
         fun onProfileFailure(profile: PlayerClientProfile, err: Throwable) {
+            if (err is CancellationException) return
             lastError = err
             val msg = err.message.orEmpty()
             val classification = PlaybackErrorClassifier.classifyThrowable(err)
-            val isExplicitClientBlock = isBotCheckError(msg) ||
-                classification.httpStatus == 400 ||
-                classification.httpStatus == 404 ||
-                classification.httpStatus == 410 ||
-                classification.httpStatus == 451
-            val shouldCooldown = if (preferVideo) {
-                classification.bucket == PlaybackErrorBucket.PERMANENT && isExplicitClientBlock
-            } else {
-                classification.bucket == PlaybackErrorBucket.PERMANENT && (isExplicitClientBlock || msg.contains("Playability"))
-            }
-            if (shouldCooldown) {
+            val isBotBlock = isBotCheckError(msg)
+            val isTrackSpecificPermanent = classification.bucket == PlaybackErrorBucket.PERMANENT &&
+                (classification.httpStatus == 400 ||
+                    classification.httpStatus == 404 ||
+                    classification.httpStatus == 410 ||
+                    classification.httpStatus == 451 ||
+                    (!preferVideo && msg.contains("Playability")))
+            if (isBotBlock || isTrackSpecificPermanent) {
                 val baseTtl = classification.retryAfterMs?.takeIf { it > 0L } ?: CLIENT_COOLDOWN_MS
                 val ttlMs = baseTtl.coerceIn(CLIENT_COOLDOWN_MIN_MS, CLIENT_COOLDOWN_MAX_MS)
-                cooldownMap[profile.clientName] = System.currentTimeMillis() + ttlMs
+                val until = System.currentTimeMillis() + ttlMs
+                // Scope track-specific invalid/playability blocks to (videoId, clientName) so other tracks are never poisoned.
+                if (isBotBlock) {
+                    globalCooldownMap[profile.clientName] = until
+                } else {
+                    trackCooldownMap[profile.clientName] = until
+                }
                 eventLogger.logCooldownAdd(
                     trackId = videoId,
                     url = "client://${profile.clientName}",
@@ -1181,7 +1209,7 @@ class InnerTubeClient(
 
         suspend fun resolveDirectStream(): ResolvedAudioStream? {
             val healthyTop2 = clientProfiles.take(2).filter {
-                (cooldownMap[it.clientName] ?: 0L) <= nowMs
+                (combinedCooldowns[it.clientName] ?: 0L) <= nowMs
             }
             val remainingProfiles = if (healthyTop2.size >= 2) {
                 val firstProfile = clientProfiles[0]
@@ -1300,7 +1328,7 @@ class InnerTubeClient(
             currentCoroutineContext().ensureActive()
 
             // Pure-HTTP Watch HTML fallback (avoids headless WebView / Chromium renderer processes)
-            val watchPageResult = runCatching {
+            val watchPageResult = runCatchingCancellable {
                 resolveViaWatchHtmlFallback(
                     videoId = videoId,
                     includeAuth = isSignedIn,
@@ -1319,7 +1347,7 @@ class InnerTubeClient(
             currentCoroutineContext().ensureActive()
 
             // Exhaust Piped/Invidious direct stream fallbacks BEFORE triggering fallback catalog search.
-            val publicFallback = runCatching {
+            val publicFallback = runCatchingCancellable {
                 resolveViaPublicFallbacks(
                     videoId = videoId,
                     timeoutMs = if (preferVideo) 6_500L else 3_000L,
@@ -1346,7 +1374,7 @@ class InnerTubeClient(
             // Gated fallback catalog search: only runs after ALL primary InnerTube profiles,
             // cross-client pairing, Watch-HTML, and public Piped/Invidious candidates are exhausted.
             if (!preferVideo) {
-                val openFallback = runCatching {
+                val openFallback = runCatchingCancellable {
                     openAudioFallbackResolver.resolve(
                         videoId = videoId,
                         trackTitle = trackTitle,
@@ -1462,7 +1490,7 @@ class InnerTubeClient(
         Result.failure(finalErr)
     }
 
-    private fun requestPlayerJson(
+    private suspend fun requestPlayerJson(
         videoId: String,
         profile: PlayerClientProfile,
         visitorData: String?,
@@ -3195,10 +3223,10 @@ class InnerTubeClient(
         error("No accessible audio formats returned by $clientTag")
     }
 
-    private fun ensureVisitorData(sampleVideoId: String): String? {
+    private suspend fun ensureVisitorData(sampleVideoId: String): String? {
         cachedVisitorData?.takeIf { it.isNotBlank() }?.let { return it }
 
-        val fromVisitorEndpoint = runCatching {
+        val fromVisitorEndpoint = runCatchingCancellable {
             val payload = buildJsonObject {
                 putJsonObject("context") {
                     putJsonObject("client") {
@@ -3422,6 +3450,7 @@ class InnerTubeClient(
                             pipedHealthTracker.markSuccess(base)
                             winner.complete(hit)
                         } else {
+                            currentCoroutineContext().ensureActive()
                             pipedHealthTracker.markFailure(base)
                         }
                     })
@@ -3439,6 +3468,7 @@ class InnerTubeClient(
                             invidiousHealthTracker.markSuccess(base)
                             winner.complete(hit)
                         } else {
+                            currentCoroutineContext().ensureActive()
                             invidiousHealthTracker.markFailure(base)
                         }
                     })
@@ -3859,7 +3889,7 @@ class InnerTubeClient(
         }.getOrNull()
     }
 
-    private fun executeInnerTubePost(
+    private suspend fun executeInnerTubePost(
         url: String,
         jsonBody: String,
         includeAuth: Boolean,
@@ -3899,7 +3929,7 @@ class InnerTubeClient(
             }
         }
 
-        http.newCall(builder.build()).execute().use { resp ->
+        http.executeCancellable(builder.build()).use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val retryAfterMs = RetryPolicy.parseRetryAfterMs(resp.header("Retry-After"))

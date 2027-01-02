@@ -21,6 +21,7 @@ import com.example.playback.PlaybackEventLogger
 import com.example.playback.StreamCacheProvider
 import com.example.playback.TtlCooldownMap
 import com.example.playback.VideoCompanionAudioRegistry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -664,10 +665,22 @@ class YouTubeMusicRepository(
         }
     }
 
+    fun peekStreamExpiryMs(track: Track): Long? {
+        val vid = extractVideoId(track) ?: return null
+        return streamCache[vid]?.expiresAtMs
+    }
+
     fun peekCachedTrack(track: Track): Track? {
         val vid = extractVideoId(track) ?: return if (isTrackPlayableDirectly(track)) track else null
         val cached = streamCache[vid]
         if (cached != null && System.currentTimeMillis() < cached.expiresAtMs - 60_000L) {
+            if (streamCacheProvider?.isOpeningBuffered(vid, cached.url) == true) {
+                eventLogger.logPrefetchHit(
+                    trackId = vid,
+                    url = cached.url,
+                    reason = "opening_buffered_cache_hit"
+                )
+            }
             return applyResolvedAudioToTrack(track, cached)
         }
         if (streamCacheProvider?.isDeviceOffline() == true) {
@@ -850,6 +863,15 @@ class YouTubeMusicRepository(
             val cached = streamCache[videoId]
             if (cached != null && System.currentTimeMillis() < cached.expiresAtMs - 60_000L) {
                 markVideoReady(videoId)
+                eventLogger.logPrefetchHit(
+                    trackId = videoId,
+                    url = cached.url,
+                    reason = if (streamCacheProvider?.isOpeningBuffered(videoId, cached.url) == true) {
+                        "opening_buffered_stream_hit"
+                    } else {
+                        "url_cache_hit"
+                    }
+                )
                 return Result.success(cached)
             }
         }
@@ -866,7 +888,8 @@ class YouTubeMusicRepository(
             streamCache[videoId] = stream
             markVideoReady(videoId)
             onStreamResolved?.invoke(videoId, stream)
-        }.onFailure {
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
             if (excludedClients.isNotEmpty() || excludedUrls.isNotEmpty()) {
                 failedClientsByVideoId.remove(videoId)
                 failedUrlsByVideoId.remove(videoId)
@@ -1377,6 +1400,7 @@ class YouTubeMusicRepository(
                 Result.success(track.copy(videoStreamUrl = stream.url))
             },
             onFailure = { err ->
+                if (err is CancellationException) throw err
                 // Offline fallback: if SimpleCache holds the complete progressive video, still play it!
                 val staleCached = videoStreamCache[vid]
                 if (!forceRefresh && staleCached != null &&

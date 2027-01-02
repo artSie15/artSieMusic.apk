@@ -670,19 +670,17 @@ fun LibraryScreen(
             .fillMaxSize()
             .testTag("library_screen")
     ) {
-        // Header + Scan Controls
+        // Scan Controls
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Offline",
-                style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.padding(end = topActionsEndPadding)
-            )
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = topActionsEndPadding),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {

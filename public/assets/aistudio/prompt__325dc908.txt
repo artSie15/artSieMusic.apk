@@ -1,0 +1,23 @@
+Please inspect the existing playback, error-handling, cache/prefetch, and source-selection code, then implement the following architecture to minimize audible pauses and false fallbacks:
+
+1. Error Classification (3 Buckets)
+- Transient (same URL): timeouts, socket resets, empty buffer stalls, HTTP 429, 500, 502, 503, 504. Retry the same URL with exponential backoff + jitter (50–100%). Do not increment the cooldown counter on the first failure.
+- Stale / Auth (refresh URL): HTTP 403, expired signatures/query params, or manifest mismatches. Re-resolve a fresh stream URL for the same track ID (1–2 times) in the background when possible before treating the source as bad.
+- Permanent (source invalid): HTTP 404, geo/age/copyright blocks, unplayable codecs, or repeated refresh failures. Put the source on a temporary TTL cooldown (e.g., 60–300s) instead of permanently blacklisting it for the session.
+
+2. Per-Track / Per-URL State Machine & Buffer Continuity
+- Scope retry counts and cooldowns to (trackId, sourceUrl), never globally.
+- Reset retry counters once bytes are read or playback advances past a healthy threshold (e.g., 3–5s).
+- Keep playing from the existing buffer/cache during brief fetch stalls; debounce UI buffering indicators (e.g., 300–500ms) and only trigger fallback after the buffer drains and retries are exhausted.
+- Respect Retry-After headers on 429/503 responses (with a reasonable max cap).
+- Add lookahead prefetching for the next track/segment and proactive URL refresh before expiry so short stalls are masked when possible.
+
+3. Timeouts & Cancellation
+- Separate connect timeouts (3–5s) from read/segment timeouts (10–15s), with a shorter soft-stall check to trigger background recovery.
+- Thread AbortSignal (or equivalent) through all retries, sleeps, prefetches, refreshes, and fetches so track skips cancel in-flight work cleanly without poisoning cooldowns or firing late fallbacks.
+
+4. Gated Fallback & Observability
+- Trigger fallback catalog search only after all primary candidates for the track have exhausted retries/refreshes or are on active cooldown; use a short crossfade/dip rather than a hard pop if swapping mid-stream.
+- Add structured logs for retry, url_refresh, cooldown_add, prefetch_hit, and fallback_used (including HTTP status, attempt count, and remaining buffer).
+
+Before writing code, briefly summarize the specific files and lines where premature blacklisting, unbuffered stalls, or early fallback currently happen. Then implement minimal, clean changes and add unit tests covering transient stalls, 403 URL refreshes, cooldown expiry, prefetch/buffer survival, and cancellation on track skip.

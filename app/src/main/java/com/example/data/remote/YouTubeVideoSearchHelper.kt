@@ -64,9 +64,12 @@ object StreamRequestHeadersRegistry {
  * so chronically dead or rate-limited hosts stop burning timeout budget on every song.
  */
 class FallbackInstanceHealthTracker(
-    private val failureCooldownMs: Long = 5 * 60_000L
+    private val failureCooldownMs: Long = 5 * 60_000L,
+    private val failuresBeforeCooldown: Int = 1
 ) {
     private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val failureCounts = ConcurrentHashMap<String, Int>()
+    private val requiredFailures = failuresBeforeCooldown.coerceAtLeast(1)
 
     fun filterHealthy(instances: List<String>, nowMs: Long = System.currentTimeMillis()): List<String> {
         val (healthy, cooled) = instances.partition { (cooldownUntilMs[it] ?: 0L) <= nowMs }
@@ -74,18 +77,38 @@ class FallbackInstanceHealthTracker(
     }
 
     fun markSuccess(base: String) {
+        failureCounts.remove(base)
         cooldownUntilMs.remove(base)
     }
 
-    fun markFailure(base: String, nowMs: Long = System.currentTimeMillis()) {
-        cooldownUntilMs[base] = nowMs + failureCooldownMs
+    fun markFailure(
+        base: String,
+        nowMs: Long = System.currentTimeMillis(),
+        immediateCooldown: Boolean = false
+    ) {
+        val count = if (immediateCooldown) {
+            requiredFailures
+        } else {
+            failureCounts.compute(base) { _, prev -> (prev ?: 0) + 1 } ?: 1
+        }
+        if (count >= requiredFailures) {
+            failureCounts.remove(base)
+            cooldownUntilMs[base] = nowMs + failureCooldownMs
+        }
     }
 
     fun isInCooldown(base: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        return (cooldownUntilMs[base] ?: 0L) > nowMs
+        val until = cooldownUntilMs[base] ?: return false
+        return if (until > nowMs) {
+            true
+        } else {
+            cooldownUntilMs.remove(base, until)
+            false
+        }
     }
 
     fun clear() {
+        failureCounts.clear()
         cooldownUntilMs.clear()
     }
 }

@@ -213,7 +213,7 @@ fun SlimCapsuleScrubber(
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val trackHeight = 4.dp.toPx()
+                val trackHeight = 8.dp.toPx()
                 val cy = size.height / 2f
                 val corner = CornerRadius(trackHeight / 2f, trackHeight / 2f)
                 drawRoundRect(
@@ -229,19 +229,6 @@ fun SlimCapsuleScrubber(
                     size = Size(fillW, trackHeight),
                     cornerRadius = corner
                 )
-                val thumbRadius = if (seekState.isDragging) 7.5.dp.toPx() else 5.5.dp.toPx()
-                drawCircle(
-                    color = accentColor,
-                    radius = thumbRadius,
-                    center = Offset(fillW.coerceIn(thumbRadius, (size.width - thumbRadius).coerceAtLeast(thumbRadius)), cy)
-                )
-                if (seekState.isDragging) {
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.25f),
-                        radius = 12.dp.toPx(),
-                        center = Offset(fillW.coerceIn(thumbRadius, (size.width - thumbRadius).coerceAtLeast(thumbRadius)), cy)
-                    )
-                }
             }
         }
 
@@ -516,7 +503,7 @@ fun CurvedPosterScrubber(
             drawPath(
                 path = bgPath,
                 color = trackColor,
-                style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = 5.6.dp.toPx(), cap = StrokeCap.Round)
             )
 
             // Active portion drawn cleanly from tStart to tThumb
@@ -535,32 +522,8 @@ fun CurvedPosterScrubber(
             drawPath(
                 path = activePath,
                 color = accentColor,
-                style = Stroke(width = 3.4.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = 6.8.dp.toPx(), cap = StrokeCap.Round)
             )
-
-            if (seekState.isDragging) {
-                drawCircle(
-                    color = accentColor.copy(alpha = 0.28f),
-                    radius = 12.dp.toPx(),
-                    center = thumb
-                )
-                drawCircle(
-                    color = accentColor,
-                    radius = 6.5.dp.toPx(),
-                    center = thumb
-                )
-            } else {
-                drawCircle(
-                    color = accentColor.copy(alpha = 0.24f),
-                    radius = 7.dp.toPx(),
-                    center = thumb
-                )
-                drawCircle(
-                    color = accentColor,
-                    radius = 3.8.dp.toPx(),
-                    center = thumb
-                )
-            }
         }
 
         // Elapsed time aligned snugly below the exact starting point of the scrubber curve
@@ -751,7 +714,7 @@ fun VerticalCurvedPosterScrubber(
             drawPath(
                 path = bgPath,
                 color = trackColor,
-                style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = 5.6.dp.toPx(), cap = StrokeCap.Round)
             )
 
             // Active progress fills upward from bottom starting point (0%) toward top ending point (100%)
@@ -769,32 +732,8 @@ fun VerticalCurvedPosterScrubber(
             drawPath(
                 path = activePath,
                 color = accentColor,
-                style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
+                style = Stroke(width = 7.0.dp.toPx(), cap = StrokeCap.Round)
             )
-
-            if (seekState.isDragging) {
-                drawCircle(
-                    color = accentColor.copy(alpha = 0.28f),
-                    radius = 12.dp.toPx(),
-                    center = thumb
-                )
-                drawCircle(
-                    color = accentColor,
-                    radius = 6.5.dp.toPx(),
-                    center = thumb
-                )
-            } else {
-                drawCircle(
-                    color = accentColor.copy(alpha = 0.24f),
-                    radius = 6.5.dp.toPx(),
-                    center = thumb
-                )
-                drawCircle(
-                    color = accentColor,
-                    radius = 3.6.dp.toPx(),
-                    center = thumb
-                )
-            }
         }
 
         // Elapsed time centered cleanly under the exact bottom starting point of the curve
@@ -894,7 +833,7 @@ fun SlimVolumeBar(
             contentAlignment = Alignment.Center
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val trackH = 3.dp.toPx()
+                val trackH = 6.dp.toPx()
                 val cy = size.height / 2f
                 val corner = CornerRadius(trackH / 2f, trackH / 2f)
                 drawRoundRect(
@@ -909,12 +848,6 @@ fun SlimVolumeBar(
                     topLeft = Offset(0f, cy - trackH / 2f),
                     size = Size(fillW, trackH),
                     cornerRadius = corner
-                )
-                val thumbR = 4.5.dp.toPx()
-                drawCircle(
-                    color = accentColor,
-                    radius = thumbR,
-                    center = Offset(fillW.coerceIn(thumbR, (size.width - thumbR).coerceAtLeast(thumbR)), cy)
                 )
             }
         }

@@ -140,6 +140,13 @@ class AppContainer(application: Application) {
                 youTubeMusicRepository.peekCachedTrack(track)
             }
         }
+        streamExpiryPeek = { track ->
+            if (track.isOpenMusicTrack) {
+                openMusicRepository.peekStreamExpiryMs(track)
+            } else {
+                youTubeMusicRepository.peekStreamExpiryMs(track)
+            }
+        }
         streamingUriResolver = { track, forceRefresh ->
             if (track.isOpenMusicTrack) {
                 openMusicRepository.resolveTrackForPlaybackResult(track, forceRefresh).getOrDefault(track)

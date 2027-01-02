@@ -6,6 +6,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.HttpDataSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -103,6 +104,9 @@ object PlaybackTimeouts {
     const val FALLBACK_READ_TIMEOUT_SECONDS = 10L
     const val PROBE_CONNECT_TIMEOUT_SECONDS = 3L
     const val PROBE_READ_TIMEOUT_SECONDS = 6L
+    const val SOFT_STALL_CHECK_MS = 4_000L
+    const val BUFFER_INDICATOR_DEBOUNCE_MS = 400L
+    const val PROACTIVE_REFRESH_MARGIN_MS = 90_000L
 }
 
 object RetryPolicy {
@@ -161,6 +165,19 @@ object RetryPolicy {
         }
         return null
     }
+
+    /**
+     * Returns true when a signed stream URL with a known [expiresAtMs] is within
+     * [refreshMarginMs] of expiring so callers can proactively refresh before hitting HTTP 403.
+     */
+    fun isUrlExpiringSoon(
+        expiresAtMs: Long?,
+        nowMs: Long = System.currentTimeMillis(),
+        refreshMarginMs: Long = PlaybackTimeouts.PROACTIVE_REFRESH_MARGIN_MS
+    ): Boolean {
+        if (expiresAtMs == null || expiresAtMs <= 0L) return false
+        return nowMs >= (expiresAtMs - refreshMarginMs.coerceAtLeast(0L))
+    }
 }
 
 /**
@@ -216,6 +233,22 @@ class PlaybackEventLogger(
             "event=cooldown_add trackId=$trackId url=${redactUrl(url)} httpStatus=${httpStatus ?: -1} " +
                 "attempt=$attempt remainingBufferMs=${remainingBufferMs.coerceAtLeast(0L)} " +
                 "ttlMs=$ttlMs reason=${sanitize(reason)}"
+        )
+    }
+
+    fun logPrefetchHit(
+        trackId: String,
+        url: String,
+        cachedBytes: Long = 0L,
+        remainingBufferMs: Long = 0L,
+        reason: String = "cache_hit"
+    ) {
+        sink(
+            TAG,
+            "event=prefetch_hit trackId=$trackId url=${redactUrl(url)} httpStatus=-1 " +
+                "attempt=0 cachedBytes=${cachedBytes.coerceAtLeast(0L)} " +
+                "remainingBufferMs=${remainingBufferMs.coerceAtLeast(0L)} " +
+                "reason=${sanitize(reason)}"
         )
     }
 
@@ -882,5 +915,41 @@ suspend fun OkHttpClient.executeCancellable(request: Request): Response {
                 }
             }
         })
+    }
+}
+
+/**
+ * Like [runCatching], but always rethrows [CancellationException] so track skips cancel cleanly
+ * without routing cancellation into failure handlers or cooldown tracking.
+ */
+inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
+
+/**
+ * Debounces UI buffering indicators so brief network blips under [debounceMs] do not flash spinners.
+ */
+class BufferingIndicatorDebouncer(
+    private val debounceMs: Long = PlaybackTimeouts.BUFFER_INDICATOR_DEBOUNCE_MS
+) {
+    private var bufferingSinceMs: Long? = null
+
+    fun onBufferingState(isBuffering: Boolean, nowMs: Long): Boolean {
+        if (!isBuffering) {
+            bufferingSinceMs = null
+            return false
+        }
+        val started = bufferingSinceMs ?: nowMs.also { bufferingSinceMs = it }
+        return (nowMs - started) >= debounceMs
+    }
+
+    fun reset() {
+        bufferingSinceMs = null
     }
 }
