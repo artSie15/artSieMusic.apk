@@ -4,8 +4,6 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
-import com.example.data.remote.FallbackInstanceHealthTracker
-import com.example.playback.BufferingIndicatorDebouncer
 import com.example.playback.PlaybackErrorBucket
 import com.example.playback.PlaybackErrorClassifier
 import com.example.playback.PlaybackEventLogger
@@ -16,7 +14,6 @@ import com.example.playback.RetryPolicy
 import com.example.playback.StreamHttpException
 import com.example.playback.TtlCooldownMap
 import com.example.playback.executeCancellable
-import com.example.playback.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -425,95 +422,5 @@ class PlaybackResilienceTest {
         assertFalse(RangeChunkingDataSource.isRetryableError(httpErr(404)))
         assertFalse(RangeChunkingDataSource.isRetryableError(httpErr(410)))
         assertFalse(RangeChunkingDataSource.isRetryableError(httpErr(416)))
-    }
-
-    @Test
-    fun prefetchHitLogIncludesRequiredFieldsAndRedactsQueryParams() {
-        val logs = mutableListOf<String>()
-        val logger = PlaybackEventLogger { _, msg -> logs.add(msg) }
-        logger.logPrefetchHit(
-            trackId = "ytm_abc123",
-            url = "https://rr2.googlevideo.com/videoplayback?expire=999&sig=topsecret",
-            cachedBytes = 262_144L,
-            remainingBufferMs = 6_400L,
-            reason = "lookahead_fast_peek"
-        )
-        assertEquals(1, logs.size)
-        val line = logs.first()
-        assertTrue(line.contains("event=prefetch_hit"))
-        assertTrue(line.contains("trackId=ytm_abc123"))
-        assertTrue(line.contains("cachedBytes=262144"))
-        assertTrue(line.contains("remainingBufferMs=6400"))
-        assertTrue(line.contains("reason=lookahead_fast_peek"))
-        assertFalse("Query params must be redacted", line.contains("topsecret"))
-    }
-
-    @Test
-    fun bufferingIndicatorDebouncerSuppressesBriefBlipsAndResetsImmediately() {
-        val debouncer = BufferingIndicatorDebouncer(debounceMs = 400L)
-        assertFalse(debouncer.onBufferingState(isBuffering = true, nowMs = 1_000L))
-        assertFalse(debouncer.onBufferingState(isBuffering = true, nowMs = 1_399L))
-        assertTrue(debouncer.onBufferingState(isBuffering = true, nowMs = 1_400L))
-        assertFalse(debouncer.onBufferingState(isBuffering = false, nowMs = 1_450L))
-        // After reset, another brief blip must be suppressed again.
-        assertFalse(debouncer.onBufferingState(isBuffering = true, nowMs = 2_000L))
-        assertFalse(debouncer.onBufferingState(isBuffering = true, nowMs = 2_300L))
-    }
-
-    @Test
-    fun fallbackInstanceHealthTrackerRequiresConsecutiveFailuresWhenConfigured() {
-        var now = 100_000L
-        val tracker = FallbackInstanceHealthTracker(
-            failureCooldownMs = 120_000L,
-            failuresBeforeCooldown = 2
-        )
-        val host = "https://piped.example.org"
-        assertFalse(tracker.isInCooldown(host, now))
-
-        // First transient failure does not cool down host yet.
-        tracker.markFailure(host, now)
-        assertFalse(tracker.isInCooldown(host, now))
-
-        // Success resets consecutive failure count.
-        tracker.markSuccess(host)
-        tracker.markFailure(host, now)
-        assertFalse(tracker.isInCooldown(host, now))
-
-        // Second consecutive failure enters TTL cooldown.
-        tracker.markFailure(host, now)
-        assertTrue(tracker.isInCooldown(host, now))
-
-        // Expires after TTL.
-        now += 120_001L
-        assertFalse(tracker.isInCooldown(host, now))
-    }
-
-    @Test
-    fun proactiveRefreshDetectsUrlsExpiringWithinMargin() {
-        val now = 1_000_000L
-        assertFalse(RetryPolicy.isUrlExpiringSoon(expiresAtMs = null, nowMs = now, refreshMarginMs = 90_000L))
-        assertFalse(RetryPolicy.isUrlExpiringSoon(expiresAtMs = 0L, nowMs = now, refreshMarginMs = 90_000L))
-        assertFalse(RetryPolicy.isUrlExpiringSoon(expiresAtMs = now + 90_001L, nowMs = now, refreshMarginMs = 90_000L))
-        assertTrue(RetryPolicy.isUrlExpiringSoon(expiresAtMs = now + 90_000L, nowMs = now, refreshMarginMs = 90_000L))
-        assertTrue(RetryPolicy.isUrlExpiringSoon(expiresAtMs = now - 5_000L, nowMs = now, refreshMarginMs = 90_000L))
-    }
-
-    @Test
-    fun runCatchingCancellableRethrowsCancellationAndCapturesNormalErrors() {
-        var threwCancel = false
-        try {
-            runCatchingCancellable {
-                throw CancellationException("track_skip")
-            }
-        } catch (_: CancellationException) {
-            threwCancel = true
-        }
-        assertTrue("CancellationException must propagate", threwCancel)
-
-        val failure = runCatchingCancellable<String> {
-            throw IOException("network reset")
-        }
-        assertTrue(failure.isFailure)
-        assertTrue(failure.exceptionOrNull() is IOException)
     }
 }

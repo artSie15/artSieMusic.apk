@@ -4298,19 +4298,8 @@ private fun PosterVideoSurface(
                 mediaController.playbackState != Player.STATE_IDLE
         )
     }
-    var rawIsBuffering by remember(mediaController, track.id, activeVideoUri) {
-        mutableStateOf(mediaController.playbackState == Player.STATE_BUFFERING)
-    }
     var isBuffering by remember(mediaController, track.id, activeVideoUri) {
-        mutableStateOf(false)
-    }
-    LaunchedEffect(rawIsBuffering) {
-        if (rawIsBuffering) {
-            kotlinx.coroutines.delay(com.example.playback.PlaybackTimeouts.BUFFER_INDICATOR_DEBOUNCE_MS)
-            isBuffering = true
-        } else {
-            isBuffering = false
-        }
+        mutableStateOf(mediaController.playbackState == Player.STATE_BUFFERING)
     }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var timedOutWithoutVideo by remember(mediaController, track.id, activeVideoUri) {
@@ -4324,7 +4313,7 @@ private fun PosterVideoSurface(
         val videoSelected = mediaController.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
         val sizeValid = playerHasVideoSize()
         val state = mediaController.playbackState
-        rawIsBuffering = state == Player.STATE_BUFFERING
+        isBuffering = state == Player.STATE_BUFFERING
         if (videoSelected || sizeValid) {
             hasVideoTrack = true
             timedOutWithoutVideo = false
@@ -4368,7 +4357,7 @@ private fun PosterVideoSurface(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                rawIsBuffering = playbackState == Player.STATE_BUFFERING
+                isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                     syncFromPlayer()
                 }
