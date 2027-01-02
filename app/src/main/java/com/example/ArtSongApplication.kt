@@ -75,7 +75,8 @@ class AppContainer(application: Application) {
     val streamCacheProvider = StreamCacheProvider(
         context = application,
         sharedHttpClient = sharedHttpClient,
-        authHeadersProvider = musicSourceConfigStore::authHeadersForUrl
+        authHeadersProvider = musicSourceConfigStore::authHeadersForUrl,
+        onDiagnosticEvent = { tag, msg -> logger.log(tag, msg) }
     )
 
     val innerTubeClient = InnerTubeClient(

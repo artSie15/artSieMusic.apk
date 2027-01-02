@@ -79,6 +79,7 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -477,7 +478,8 @@ fun ArtSongRootApp(
             } else {
                 snackbarHostState.showSnackbar(
                     message = err,
-                    withDismissAction = true
+                    withDismissAction = true,
+                    duration = SnackbarDuration.Long
                 )
             }
             vm.clearPlaybackError()

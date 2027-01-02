@@ -19,6 +19,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.ParserException
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceException
@@ -283,6 +284,7 @@ class ArtSongPlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val serviceLogger = (applicationContext as? ArtSongApplication)?.container?.logger
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playheadSyncHandler.removeCallbacks(playheadSyncRunnable)
@@ -293,7 +295,41 @@ class ArtSongPlaybackService : MediaLibraryService() {
                 )
                 if (isPlaying) {
                     playheadSyncHandler.post(playheadSyncRunnable)
+                } else {
+                    serviceLogger?.log(
+                        "PlaybackService",
+                        "isPlaying=false state=${playbackStateName(player.playbackState)} " +
+                            "playWhenReady=${player.playWhenReady} " +
+                            "suppression=${suppressionReasonName(player.playbackSuppressionReason)} " +
+                            "pos=${player.currentPosition}ms/${player.duration}ms buf=${player.bufferedPosition}ms"
+                    )
                 }
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                serviceLogger?.log(
+                    "PlaybackService",
+                    "playWhenReady=$playWhenReady reason=${playWhenReadyReasonName(reason)} " +
+                        "pos=${player.currentPosition}ms/${player.duration}ms"
+                )
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    serviceLogger?.log(
+                        "PlaybackService",
+                        "Playback suppressed: ${suppressionReasonName(playbackSuppressionReason)} " +
+                            "pos=${player.currentPosition}ms"
+                    )
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                serviceLogger?.log(
+                    "PlaybackService",
+                    "PlayerError ${error.errorCodeName} pos=${player.currentPosition}ms/${player.duration}ms " +
+                        "buf=${player.bufferedPosition}ms cause=${error.cause?.javaClass?.simpleName}: ${error.message}"
+                )
             }
 
             override fun onPositionDiscontinuity(
@@ -317,6 +353,11 @@ class ArtSongPlaybackService : MediaLibraryService() {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                serviceLogger?.log(
+                    "PlaybackService",
+                    "state=${playbackStateName(playbackState)} playWhenReady=${player.playWhenReady} " +
+                        "pos=${player.currentPosition}ms/${player.duration}ms buf=${player.bufferedPosition}ms"
+                )
                 if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                     playheadSyncHandler.removeCallbacks(playheadSyncRunnable)
                     StudioBassTelemetry.setPlaybackState(
@@ -492,5 +533,29 @@ class ArtSongPlaybackService : MediaLibraryService() {
                 )
                 .build()
         }
+    }
+
+    private fun playbackStateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> "UNKNOWN($state)"
+    }
+
+    private fun playWhenReadyReasonName(reason: Int): String = when (reason) {
+        Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "USER_REQUEST"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "AUDIO_FOCUS_LOSS"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "AUDIO_BECOMING_NOISY"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "REMOTE"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "END_OF_MEDIA_ITEM"
+        else -> "OTHER($reason)"
+    }
+
+    private fun suppressionReasonName(reason: Int): String = when (reason) {
+        Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "NONE"
+        Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS -> "TRANSIENT_AUDIO_FOCUS_LOSS"
+        Player.PLAYBACK_SUPPRESSION_REASON_UNSUITABLE_AUDIO_OUTPUT -> "UNSUITABLE_AUDIO_OUTPUT"
+        else -> "OTHER($reason)"
     }
 }

@@ -1,0 +1,5 @@
+Every track pauses automatically after about 25 to 30 seconds. Please inspect the entire codebase and:
+1. Remove any setTimeout, setInterval, demo/preview timers, or endSeconds limits that pause or stop playback early.
+2. Check the YouTube player state handlers (onStateChange / onError) so playback doesn't get interrupted or paused automatically.
+3. Log any playback errors to the screen or console so I can see why it stops if it happens again.
+4. Make sure you are using the standard YouTube IFrame Player API properly so full tracks play continuously.

@@ -27,20 +27,23 @@ class RangeChunkingDataSource(
     private val upstream: DataSource,
     private val initialChunkBytes: Long = DEFAULT_INITIAL_CHUNK_BYTES,
     private val chunkBytes: Long = DEFAULT_CHUNK_BYTES,
-    private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES
+    private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
+    private val onEvent: ((String) -> Unit)? = null
 ) : DataSource {
 
     class Factory(
         private val upstreamFactory: DataSource.Factory,
         private val initialChunkBytes: Long = DEFAULT_INITIAL_CHUNK_BYTES,
         private val chunkBytes: Long = DEFAULT_CHUNK_BYTES,
-        private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES
+        private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
+        private val onEvent: ((String) -> Unit)? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource = RangeChunkingDataSource(
             upstream = upstreamFactory.createDataSource(),
             initialChunkBytes = initialChunkBytes,
             chunkBytes = chunkBytes,
-            maxChunkRetries = maxChunkRetries
+            maxChunkRetries = maxChunkRetries,
+            onEvent = onEvent
         )
     }
 
@@ -116,10 +119,12 @@ class RangeChunkingDataSource(
                 } catch (e: IOException) {
                     if (isRetryableError(e) && retriesForPosition < maxChunkRetries) {
                         retriesForPosition++
+                        onEvent?.invoke("Chunk $chunkIndex read retry $retriesForPosition/$maxChunkRetries at byte $currentPosition: ${e.message}")
                         closeUpstreamQuietly()
                         sleepBeforeRetry(retriesForPosition, e)
                         continue
                     }
+                    onEvent?.invoke("Chunk $chunkIndex read error at byte $currentPosition/$knownTotalLength: ${e.javaClass.simpleName}: ${e.message}")
                     throw e
                 }
 
@@ -145,17 +150,23 @@ class RangeChunkingDataSource(
                 if (bytesReadInChunk == 0L) {
                     if (retriesForPosition < maxChunkRetries && !Thread.currentThread().isInterrupted) {
                         retriesForPosition++
+                        onEvent?.invoke("Chunk $chunkIndex empty at byte $currentPosition, retry $retriesForPosition/$maxChunkRetries")
                         sleepBeforeRetry(retriesForPosition, IOException("Empty chunk at $currentPosition"))
                         continue
                     }
                     if (hasMoreKnownBytes) {
+                        onEvent?.invoke("Premature end of stream at byte $currentPosition of $knownTotalLength (chunk $chunkIndex)")
                         throw IOException("Premature end of stream at $currentPosition of $knownTotalLength")
                     }
+                    onEvent?.invoke("Stream ended after empty chunk $chunkIndex at byte $currentPosition (unknown total length)")
                     return C.RESULT_END_OF_INPUT
                 }
                 if (hasMoreKnownBytes) {
                     // Server closed or truncated this range before the known end of the media.
                     // Continue reading from currentPosition instead of silently terminating audio.
+                    if (lastChunkRequestedLen != C.LENGTH_UNSET.toLong() && bytesReadInChunk < lastChunkRequestedLen) {
+                        onEvent?.invoke("Chunk $chunkIndex short read ($bytesReadInChunk/$lastChunkRequestedLen bytes) at $currentPosition/$knownTotalLength; continuing")
+                    }
                     consecutiveShortUnknownChunks = 0
                     chunkIndex++
                     continue
@@ -165,9 +176,11 @@ class RangeChunkingDataSource(
                 ) {
                     if (consecutiveShortUnknownChunks < maxChunkRetries && !Thread.currentThread().isInterrupted) {
                         consecutiveShortUnknownChunks++
+                        onEvent?.invoke("Chunk $chunkIndex short read ($bytesReadInChunk/$lastChunkRequestedLen) with unknown length; probing next at byte $currentPosition")
                         chunkIndex++
                         continue
                     }
+                    onEvent?.invoke("Chunk $chunkIndex truncated at byte $currentPosition after $consecutiveShortUnknownChunks retries (unknown total length)")
                     return C.RESULT_END_OF_INPUT
                 }
                 consecutiveShortUnknownChunks = 0
@@ -201,9 +214,11 @@ class RangeChunkingDataSource(
                 val hasProgress = chunkIndex > 0 || currentPosition > initialPosition
                 if (hasProgress && isRetryableError(e) && retriesForPosition < maxChunkRetries) {
                     retriesForPosition++
+                    onEvent?.invoke("Chunk $chunkIndex open retry $retriesForPosition/$maxChunkRetries at byte $currentPosition: ${e.message}")
                     sleepBeforeRetry(retriesForPosition, e)
                     continue
                 }
+                onEvent?.invoke("Chunk $chunkIndex open error at byte $currentPosition/$knownTotalLength: ${e.javaClass.simpleName}: ${e.message}")
                 throw e
             }
         }
@@ -240,14 +255,27 @@ class RangeChunkingDataSource(
         }
 
         if (chunkIndex == 0 && currentPosition == initialPosition) {
+            val contentLengthHeader = findHeaderIgnoreCase(headers, "Content-Length")?.trim()?.toLongOrNull()
             if (contentRange == null && !isQueryRangeRequest(spec.uri)) {
                 // Server returned 200 OK instead of 206 Partial Content; reopen without length cap so audio isn't truncated.
+                if (contentLengthHeader != null && contentLengthHeader > reqLen) {
+                    onEvent?.invoke("Server ignored Range (200 OK full length=$contentLengthHeader); disabling chunking at byte $currentPosition")
+                    chunkingActive = false
+                    cachedResponseHeaders = headers
+                    return returned
+                }
                 closeUpstreamQuietly()
                 chunkingActive = false
                 val fullLen = upstream.open(spec)
                 chunkOpen = true
                 cachedResponseHeaders = upstream.responseHeaders
                 return fullLen
+            }
+            if (contentRange == null && contentLengthHeader != null && contentLengthHeader > reqLen) {
+                onEvent?.invoke("Query-range returned full response (length=$contentLengthHeader > $reqLen); disabling chunking")
+                chunkingActive = false
+                cachedResponseHeaders = headers
+                return returned
             }
             cachedResponseHeaders = headers
         }
@@ -299,8 +327,9 @@ class RangeChunkingDataSource(
     }
 
     companion object {
-        const val DEFAULT_INITIAL_CHUNK_BYTES = 512L * 1024L
-        const val DEFAULT_CHUNK_BYTES = 1024L * 1024L
+        // Use 1 MB initial / 2 MB subsequent chunks so playback doesn't hit a chunk boundary right at ~25-30s.
+        const val DEFAULT_INITIAL_CHUNK_BYTES = 1024L * 1024L
+        const val DEFAULT_CHUNK_BYTES = 2L * 1024L * 1024L
         const val DEFAULT_MAX_CHUNK_RETRIES = 4
 
         internal fun isQueryRangeRequest(uri: Uri): Boolean {

@@ -1996,12 +1996,12 @@ internal fun DiagnosticsCategoryScreen(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        diagnosticLogs.takeLast(20).reversed().forEach { line ->
+                        diagnosticLogs.takeLast(50).reversed().forEach { line ->
                             Text(
                                 text = line,
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
+                                maxLines = 4,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }

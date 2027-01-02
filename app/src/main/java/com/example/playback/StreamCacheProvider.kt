@@ -60,7 +60,8 @@ data class OfflineCachedStreamEntry(
 class StreamCacheProvider(
     private val context: Context,
     private val sharedHttpClient: OkHttpClient,
-    private val authHeadersProvider: ((String) -> Map<String, String>)? = null
+    private val authHeadersProvider: ((String) -> Map<String, String>)? = null,
+    private val onDiagnosticEvent: ((tag: String, message: String) -> Unit)? = null
 ) {
     private val lock = Any()
 
@@ -81,6 +82,7 @@ class StreamCacheProvider(
     private val offlineIndexJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val offlineStreamIndex = ConcurrentHashMap<String, OfflineCachedStreamEntry>()
     private val activeFullCacheIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeFullCacheWriters = ConcurrentHashMap<String, CacheWriter>()
     @Volatile private var offlineIndexLoaded = false
 
     private fun prewarmTrackingKey(videoId: String?, streamUrl: String): String {
@@ -279,6 +281,7 @@ class StreamCacheProvider(
     fun cancelPrewarm(videoId: String?) {
         val clean = videoId?.trim()?.takeIf { it.isNotBlank() } ?: return
         activePrewarmWriters.remove(clean)?.cancel()
+        activeFullCacheWriters.remove(clean)?.cancel()
     }
 
     fun cancelAllPrewarms() {
@@ -286,13 +289,20 @@ class StreamCacheProvider(
         for (key in keys) {
             activePrewarmWriters.remove(key)?.cancel()
         }
+        val fullKeys = activeFullCacheWriters.keys.toList()
+        for (key in fullKeys) {
+            activeFullCacheWriters.remove(key)?.cancel()
+        }
         runCatching { prewarmHttpClient.dispatcher.cancelAll() }
     }
 
     fun buildUpstreamFactory(): DefaultDataSource.Factory {
         val okHttpFactory = OkHttpDataSource.Factory(streamCallFactory)
         val guardedFactory = NonHtmlGuardDataSource.Factory(okHttpFactory)
-        val chunkedFactory = RangeChunkingDataSource.Factory(guardedFactory)
+        val chunkedFactory = RangeChunkingDataSource.Factory(
+            upstreamFactory = guardedFactory,
+            onEvent = onDiagnosticEvent?.let { cb -> { msg -> cb("RangeStream", msg) } }
+        )
         return DefaultDataSource.Factory(context, chunkedFactory)
     }
 
@@ -867,6 +877,15 @@ class StreamCacheProvider(
         if (!activeFullCacheIds.add(cleanId)) return
         offlineIndexScope.launch {
             try {
+                // Give ExoPlayer a generous head start so background full-track caching never competes
+                // with active playback for googlevideo.com burst bandwidth or SimpleCache span locks.
+                kotlinx.coroutines.delay(15_000L)
+                var waited = 0
+                while (playbackBusy && waited < 60) {
+                    kotlinx.coroutines.delay(1_000L)
+                    waited++
+                }
+                if (playbackBusy || isDeviceOffline()) return@launch
                 val cache = runCatching { getOrCreateCache() }.getOrNull() ?: return@launch
                 val existingLen = runCatching {
                     ContentMetadata.getContentLength(cache.getContentMetadata(key))
@@ -875,9 +894,8 @@ class StreamCacheProvider(
                     recordPlayedStreamMeta(cleanId, streamUrl, codecName, bitrateKbps, sampleRateHz, isPinnedLiked = if (isPinnedLiked) true else null)
                     return@launch
                 }
-                if (isDeviceOffline()) return@launch
 
-                val factory = buildCacheFactoryForClient(prewarmHttpClient)
+                val factory = buildCacheFactoryForClient(streamCallFactory)
                 val ds = factory.createDataSourceForDownloading()
                 val spec = DataSpec.Builder()
                     .setUri(Uri.parse(streamUrl))
@@ -886,7 +904,12 @@ class StreamCacheProvider(
                     .setKey(key)
                     .build()
                 val writer = CacheWriter(ds, spec, ByteArray(32 * 1024), null)
+                activeFullCacheWriters[cleanId] = writer
                 runCatching { writer.cache() }
+                    .onFailure { err ->
+                        onDiagnosticEvent?.invoke("OfflineCache", "Background cache stopped for $cleanId: ${err.message}")
+                    }
+                activeFullCacheWriters.remove(cleanId, writer)
                 recordPlayedStreamMeta(
                     videoId = cleanId,
                     streamUrl = streamUrl,
@@ -896,6 +919,7 @@ class StreamCacheProvider(
                     isPinnedLiked = if (isPinnedLiked) true else null
                 )
             } finally {
+                activeFullCacheWriters.remove(cleanId)
                 activeFullCacheIds.remove(cleanId)
             }
         }
